@@ -268,6 +268,7 @@ def create_space(
     return {
         "status": "ok",
         "space": normalized_name,
+        "space_id": normalized_name,
         "owner": normalized_owner,
         "type": space_type,
         "path": str(vault_space_dir),

@@ -26,7 +26,7 @@ Registro incremental de checkpoints, resultados de verificación y bloqueos exte
 ## Loop Progress Tracker
 
 - [x] **Phase 0** — Read-only assessment, scorecard, matrix, legacy debt inventory, and plan
-- [ ] **Loop 1** — Guardrails & Schema Lock
+- [x] **Loop 1** — Guardrails & Schema Lock (`186 passed in 3.04s`, 0 lint/mypy/bandit issues)
 - [ ] **Loop 2** — Hardening & Security
 - [ ] **Loop 3** — Memory Engine & Resilience
 - [ ] **Loop 4** — MCP & CLI Professionalism
