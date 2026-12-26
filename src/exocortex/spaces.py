@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import logging
 import re
 from pathlib import Path
@@ -74,31 +75,42 @@ def load_spaces_config(
             if str_path in _CONFIG_CACHE:
                 cached_mtime, cached_data = _CONFIG_CACHE[str_path]
                 if cached_mtime == mtime:
-                    return cached_data
+                    return copy.deepcopy(cached_data)
 
             content = target_path.read_text(encoding="utf-8")
             parsed = yaml.safe_load(content)
             if isinstance(parsed, dict) and "spaces" in parsed and "users" in parsed:
-                _CONFIG_CACHE[str_path] = (mtime, parsed)
-                return parsed
+                _CONFIG_CACHE[str_path] = (mtime, copy.deepcopy(parsed))
+                return copy.deepcopy(parsed)
+            logger.warning(
+                "Invalid spaces config at %s; using defaults without overwriting",
+                target_path,
+            )
+            return copy.deepcopy(DEFAULT_SPACES_CONFIG)
         except Exception as e:
-            logger.warning("Error reading %s: %s; using default config", target_path, e)
+            logger.warning(
+                "Error reading %s: %s; returning default copy without overwriting",
+                target_path,
+                e,
+            )
+            return copy.deepcopy(DEFAULT_SPACES_CONFIG)
 
     # Initialize default config file if it does not exist
+    defaults = copy.deepcopy(DEFAULT_SPACES_CONFIG)
     try:
         target_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_target = target_path.with_suffix(".yaml.tmp")
         tmp_target.write_text(
-            yaml.safe_dump(DEFAULT_SPACES_CONFIG, sort_keys=False),
+            yaml.safe_dump(defaults, sort_keys=False),
             encoding="utf-8",
         )
         tmp_target.replace(target_path)
         mtime = target_path.stat().st_mtime
-        _CONFIG_CACHE[str_path] = (mtime, DEFAULT_SPACES_CONFIG)
+        _CONFIG_CACHE[str_path] = (mtime, copy.deepcopy(defaults))
     except Exception as e:
         logger.debug("Could not write default spaces.yaml to %s: %s", target_path, e)
 
-    return DEFAULT_SPACES_CONFIG
+    return defaults
 
 
 def resolve_allowed_spaces(
@@ -167,10 +179,6 @@ def resolve_remember_space(
             return f"personal-{normalized_user}"
         return default_space
 
-    if normalized_user == "mercedes":
-        return "personal-mercedes" if "personal-mercedes" in allowed else default_space
-    if normalized_user == "fsirio":
-        return default_space if default_space in allowed else "personal-fsirio"
     if default_space in allowed:
         return default_space
     return allowed[0] if allowed else default_space
@@ -230,6 +238,9 @@ def create_space(
 
     spaces = config.setdefault("spaces", {})
     users = config.setdefault("users", {})
+
+    if normalized_name in spaces:
+        raise ValueError(f"Space '{normalized_name}' already exists.")
 
     spaces[normalized_name] = {
         "type": space_type,

@@ -37,12 +37,16 @@ _LABELS = {
 }
 
 _LUCENE_SPECIAL_RE = re.compile(r'([+\-!(){}\[\]^"~*?:\\/]|&&|\|\|)')
+_LUCENE_BOOL_RE = re.compile(r"\b(AND|OR|NOT|TO)\b")
+_MAX_LUCENE_QUERY_CHARS = 1000
 
 
 def _escape_lucene_query(query: str) -> str:
-    """Escape Lucene special syntax characters to prevent ParseException crashes."""
-    escaped = _LUCENE_SPECIAL_RE.sub(r"\\\1", query).strip()
-    return escaped
+    """Escape Lucene special syntax and boolean operators to prevent crashes."""
+    trimmed = query.strip()[:_MAX_LUCENE_QUERY_CHARS]
+    escaped = _LUCENE_SPECIAL_RE.sub(r"\\\1", trimmed)
+    escaped = _LUCENE_BOOL_RE.sub(lambda match: match.group(1).lower(), escaped)
+    return escaped.strip()
 
 
 class Neo4jStore:
@@ -98,7 +102,15 @@ class Neo4jStore:
                 "FOR (claim:Claim) REQUIRE claim.id IS UNIQUE"
             ),
         ]
-        if embedding_dimensions:
+        if embedding_dimensions is not None:
+            if (
+                not isinstance(embedding_dimensions, int)
+                or isinstance(embedding_dimensions, bool)
+                or not (0 < embedding_dimensions <= 8192)
+            ):
+                raise ValueError(
+                    f"Invalid embedding_dimensions: {embedding_dimensions}"
+                )
             statements.append(
                 "CREATE VECTOR INDEX note_embedding IF NOT EXISTS "
                 "FOR (note:Note) ON (note.embedding) OPTIONS {indexConfig: {"
@@ -140,7 +152,7 @@ class Neo4jStore:
                     "UNWIND $notes AS row "
                     "MERGE (note:Note {id: row.id}) "
                     "REMOVE note:Project:Task:Decision:Pattern:Incident:Command:"
-                    "Repository:System:Workflow "
+                    "Repository:System:Workflow:ProactiveIntent "
                     f"SET note:{label} "
                     "SET note += row.properties",
                     notes=typed_rows,

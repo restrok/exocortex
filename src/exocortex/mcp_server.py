@@ -6,17 +6,23 @@ import asyncio
 import contextlib
 import hashlib
 import hmac
+import re
+import uuid
 from datetime import date
 from pathlib import Path
 from typing import Any, cast
+from urllib.parse import urlsplit
 
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
+from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from exocortex.config import Settings
 from exocortex.dashboard import get_dashboard_data, render_dashboard_html
+from exocortex.logging_config import reset_request_id, set_request_id
 from exocortex.models import (
     AnswerMode,
     Claim,
@@ -42,32 +48,135 @@ _SECURITY_HEADERS: dict[str, str] = {
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
     "Referrer-Policy": "no-referrer",
+    "Content-Security-Policy": (
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+        "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+        "object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+    ),
 }
+_SAFE_REQUEST_ID_RE = re.compile(r"^[a-zA-Z0-9._-]{1,64}$")
+_MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+
+def _configured_auth_token(settings: Settings) -> str:
+    """Return the trimmed MCP auth token when configured, else empty string."""
+    if settings.mcp_auth_token is None:
+        return ""
+    return settings.mcp_auth_token.get_secret_value().strip()
+
+
+def _is_token_valid(auth_header: str, expected: str) -> bool:
+    """Validate a Bearer authorization header in constant time."""
+    if not expected:
+        return True
+    prefix = "bearer "
+    if not auth_header.lower().startswith(prefix):
+        return False
+    provided = auth_header[len(prefix) :].strip()
+    return hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
 
 
 def _check_request_auth(request: Request, settings: Settings) -> JSONResponse | None:
     """Return a 401 response when optional Bearer authentication fails."""
-    if settings.mcp_auth_token is None:
-        return None
-    expected = settings.mcp_auth_token.get_secret_value().strip()
+    expected = _configured_auth_token(settings)
     if not expected:
         return None
-    auth_header = request.headers.get("authorization", "")
-    prefix = "bearer "
-    if not auth_header.lower().startswith(prefix):
-        return JSONResponse(
-            {"error": "Unauthorized"},
-            status_code=401,
-            headers=_SECURITY_HEADERS,
-        )
-    provided = auth_header[len(prefix) :].strip()
-    if not hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8")):
+    if not _is_token_valid(request.headers.get("authorization", ""), expected):
         return JSONResponse(
             {"error": "Unauthorized"},
             status_code=401,
             headers=_SECURITY_HEADERS,
         )
     return None
+
+
+def _is_same_origin(origin: str, host: str) -> bool:
+    """Return whether a browser Origin header matches the request Host header."""
+    if not origin:
+        return True
+    parsed = urlsplit(origin)
+    if not parsed.netloc:
+        return False
+    return parsed.netloc.lower() == host.lower()
+
+
+class _ExocortexASGIMiddleware:
+    """Pure ASGI middleware enforcing auth, CSRF checks, headers, and request IDs."""
+
+    def __init__(self, app: ASGIApp, settings: Settings) -> None:
+        self._app = app
+        self._settings = settings
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self._app(scope, receive, send)
+            return
+
+        headers = {
+            k.decode("latin-1").lower(): v.decode("latin-1")
+            for k, v in scope.get("headers", [])
+        }
+        incoming_id = headers.get("x-request-id", "").strip()
+        req_id = (
+            incoming_id if _SAFE_REQUEST_ID_RE.match(incoming_id) else uuid.uuid4().hex
+        )
+        token = set_request_id(req_id)
+
+        async def send_with_headers(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                raw_headers = list(message.get("headers", []))
+                existing_keys = {k.lower() for k, _ in raw_headers}
+                for key, value in _SECURITY_HEADERS.items():
+                    if key.lower().encode("latin-1") not in existing_keys:
+                        raw_headers.append(
+                            (key.lower().encode("latin-1"), value.encode("latin-1"))
+                        )
+                if b"x-request-id" not in existing_keys:
+                    raw_headers.append((b"x-request-id", req_id.encode("latin-1")))
+                message["headers"] = raw_headers
+            await send(message)
+
+        try:
+            path = scope.get("path", "")
+            method = scope.get("method", "GET").upper()
+            if path != "/healthz":
+                expected = _configured_auth_token(self._settings)
+                if expected and not _is_token_valid(
+                    headers.get("authorization", ""), expected
+                ):
+                    response = JSONResponse({"error": "Unauthorized"}, status_code=401)
+                    await response(scope, receive, send_with_headers)
+                    return
+
+            if path.startswith("/api/") and method in _MUTATING_METHODS:
+                origin = headers.get("origin", "")
+                host = headers.get("host", "")
+                if origin and not _is_same_origin(origin, host):
+                    response = JSONResponse(
+                        {"error": "Cross-origin request rejected"},
+                        status_code=403,
+                    )
+                    await response(scope, receive, send_with_headers)
+                    return
+
+            await self._app(scope, receive, send_with_headers)
+        finally:
+            reset_request_id(token)
+
+
+class _ExocortexFastMCP(FastMCP):
+    """FastMCP subclass wrapping Streamable HTTP with pure ASGI security middleware."""
+
+    def __init__(self, *args: Any, exocortex_settings: Settings, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._exocortex_settings = exocortex_settings
+
+    def streamable_http_app(self) -> Starlette:
+        app = super().streamable_http_app()
+        return cast(
+            Starlette,
+            _ExocortexASGIMiddleware(app, self._exocortex_settings),
+        )
 
 
 def _display_note_with_claims(note: VaultNote) -> tuple[VaultNote, str]:
@@ -147,8 +256,9 @@ def create_server(settings: Settings | None = None) -> FastMCP:
     settings = settings or Settings()
     service = BrainService(settings)
 
-    mcp = FastMCP(
+    mcp = _ExocortexFastMCP(
         name="Codex Work Brain",
+        exocortex_settings=settings,
         instructions=(
             "Use brain_recommend_workflow before executing a repeated task, "
             "then use brain_search for historical context. Deprioritized "
@@ -173,6 +283,12 @@ def create_server(settings: Settings | None = None) -> FastMCP:
         streamable_http_path="/mcp",
         stateless_http=True,
     )
+
+    @mcp.custom_route("/healthz", methods=["GET"])
+    async def healthz(request: Request) -> JSONResponse:
+        """Minimal unauthenticated liveness endpoint for container healthchecks."""
+        del request
+        return JSONResponse({"status": "ok"}, headers=_SECURITY_HEADERS)
 
     @mcp.custom_route("/", methods=["GET"])
     async def dashboard_root(request: Request) -> HTMLResponse | JSONResponse:
@@ -219,7 +335,11 @@ def create_server(settings: Settings | None = None) -> FastMCP:
         user_id: str | None = None,
     ) -> dict[str, Any]:
         """Search prior knowledge and return source-grounded results."""
-        allowed_spaces = resolve_allowed_spaces(user_id, space_id=space_id)
+        allowed_spaces = resolve_allowed_spaces(
+            user_id,
+            space_id=space_id,
+            data_dir=settings.data_dir,
+        )
         response = await asyncio.to_thread(
             service.search_response,
             query,
@@ -248,8 +368,8 @@ def create_server(settings: Settings | None = None) -> FastMCP:
 
         def _get() -> dict[str, Any]:
             note = service.get_note(note_id)
-            if note and user_id is not None:
-                allowed = resolve_allowed_spaces(user_id)
+            if note is not None:
+                allowed = resolve_allowed_spaces(user_id, data_dir=settings.data_dir)
                 if note.metadata.space_id not in allowed:
                     note = None
             display_note, claim_status = (
@@ -314,7 +434,11 @@ def create_server(settings: Settings | None = None) -> FastMCP:
         if offset < 0:
             raise ValueError("offset must be non-negative.")
 
-        allowed_spaces = resolve_allowed_spaces(user_id, space_id=space_id)
+        allowed_spaces = resolve_allowed_spaces(
+            user_id,
+            space_id=space_id,
+            data_dir=settings.data_dir,
+        )
 
         def _list_by_date() -> dict[str, Any]:
             coverage = service.date_coverage(
@@ -385,7 +509,11 @@ def create_server(settings: Settings | None = None) -> FastMCP:
         user_id: str | None = None,
     ) -> dict[str, Any]:
         """List notes connected to one or more canonical labels."""
-        allowed_spaces = resolve_allowed_spaces(user_id, space_id=space_id)
+        allowed_spaces = resolve_allowed_spaces(
+            user_id,
+            space_id=space_id,
+            data_dir=settings.data_dir,
+        )
 
         def _list_by_label() -> dict[str, Any]:
             data = [
@@ -421,7 +549,11 @@ def create_server(settings: Settings | None = None) -> FastMCP:
         user_id: str | None = None,
     ) -> dict[str, Any]:
         """Recommend active workflows relevant to a task or problem."""
-        allowed_spaces = resolve_allowed_spaces(user_id, space_id=space_id)
+        allowed_spaces = resolve_allowed_spaces(
+            user_id,
+            space_id=space_id,
+            data_dir=settings.data_dir,
+        )
         response = await asyncio.to_thread(
             service.recommend_workflow_response,
             task,
@@ -438,11 +570,18 @@ def create_server(settings: Settings | None = None) -> FastMCP:
             openWorldHint=False,
         )
     )
-    async def brain_get_workflow(workflow_id: str) -> dict[str, Any]:
+    async def brain_get_workflow(
+        workflow_id: str,
+        user_id: str | None = None,
+    ) -> dict[str, Any]:
         """Return one active workflow with its evidence references."""
 
         def _get_workflow() -> dict[str, Any]:
             note = service.get_workflow(workflow_id)
+            if note is not None:
+                allowed = resolve_allowed_spaces(user_id, data_dir=settings.data_dir)
+                if note.metadata.space_id not in allowed:
+                    note = None
             return ResponseEnvelope(
                 status="ok" if note else "not_found",
                 method="workflow-get",
@@ -563,13 +702,21 @@ def create_server(settings: Settings | None = None) -> FastMCP:
         transcript_jsonl: str,
         conversation_id: str,
         space_id: str | None = None,
+        user_id: str | None = None,
     ) -> dict[str, Any]:
         """Ingest transcript JSONL over MCP without filesystem mounts."""
+        normalized_user = user_id.strip().lower() if user_id else None
+        target_space = resolve_remember_space(
+            user_id=normalized_user,
+            space_id=space_id,
+            default_space=settings.default_space,
+            data_dir=settings.data_dir,
+        )
         response = await asyncio.to_thread(
             service.ingest_antigravity_transcript,
             transcript_jsonl=transcript_jsonl,
             conversation_id=conversation_id,
-            space_id=space_id or settings.default_space,
+            space_id=target_space,
         )
         return response.model_dump(mode="json")
 
@@ -593,6 +740,7 @@ def create_server(settings: Settings | None = None) -> FastMCP:
             user_id=normalized_user,
             space_id=space_id,
             default_space=settings.default_space,
+            data_dir=settings.data_dir,
         )
         response = await asyncio.to_thread(
             service.remember_response,

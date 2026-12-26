@@ -64,13 +64,13 @@ chmod 640 "${MANIFEST_PATH}"
 
 # 3. Initialize SQLite index.db using schema.sql via Python 3
 echo "Initializing SQLite database schema at: ${INDEX_DB_PATH}"
-python3 - <<EOF
+python3 - "${INDEX_DB_PATH}" "${SCHEMA_SQL}" <<'EOF'
 import sqlite3
 import sys
 from pathlib import Path
 
-db_path = Path("${INDEX_DB_PATH}")
-schema_path = Path("${SCHEMA_SQL}")
+db_path = Path(sys.argv[1])
+schema_path = Path(sys.argv[2])
 
 if not schema_path.is_file():
     print(f"Error: Schema SQL file not found at {schema_path}", file=sys.stderr)
@@ -104,7 +104,7 @@ TARGET_GROUP="$(id -gn "${TARGET_USER}" 2>/dev/null || echo "${TARGET_USER}")"
 
 if [ "$(id -u)" -eq 0 ] && [ "${TARGET_USER}" != "root" ]; then
     echo "Setting ownership to ${TARGET_USER}:${TARGET_GROUP}..."
-    chown -R "${TARGET_USER}:${TARGET_GROUP}" "${ASSETS_ROOT}"
+    chown -Rh "${TARGET_USER}:${TARGET_GROUP}" "${ASSETS_ROOT}"
 fi
 
 echo "==> Assets store successfully initialized at ${ASSETS_ROOT}:"

@@ -842,19 +842,25 @@ class BrainService:
         owner: str | None = None,
     ) -> VaultNote:
         """Register a proactive conditional intent into the canonical Vault."""
-        eval_params = eval_params or {}
+        sanitized_title = self.sanitizer.sanitize(title).text.strip()
+        sanitized_goal = self.sanitizer.sanitize(goal_description).text.strip()
+        sanitized_time = self.sanitizer.sanitize(target_event_timestamp).text.strip()
+        sanitized_tool = self.sanitizer.sanitize(eval_tool_target).text.strip()
+        sanitized_params = json.loads(
+            self.sanitizer.sanitize(json.dumps(eval_params or {}, default=str)).text
+        )
         managed_body = (
             f"## Intent\n"
-            f"- goal: {goal_description}\n"
-            f"- target_time: {target_event_timestamp}\n"
+            f"- goal: {sanitized_goal}\n"
+            f"- target_time: {sanitized_time}\n"
             f"- horizon_hours: {decision_horizon_hours}\n"
-            f"- eval_tool: {eval_tool_target}\n"
-            f"- eval_params: {eval_params}\n"
+            f"- eval_tool: {sanitized_tool}\n"
+            f"- eval_params: {sanitized_params}\n"
             f"- status: active\n"
         )
         metadata = NoteMetadata(
             type="proactive_intent",
-            title=title,
+            title=sanitized_title,
             space_id=space_id,
             owner=owner,
             labels=["topic:proactive-intent", "topic:orchestration"],
@@ -898,22 +904,32 @@ class BrainService:
         if note is None:
             return None
 
+        sanitized_status = self.sanitizer.sanitize(status).text.strip()
+        sanitized_context = (
+            json.loads(
+                self.sanitizer.sanitize(json.dumps(context_data, default=str)).text
+            )
+            if context_data
+            else None
+        )
         content = note.content
         if "- status:" in content:
             new_content = re.sub(
                 r"- status:\s*[^\n]+",
-                f"- status: {status}",
+                f"- status: {sanitized_status}",
                 content,
             )
         else:
-            new_content = f"{content.rstrip()}\n- status: {status}\n"
+            new_content = f"{content.rstrip()}\n- status: {sanitized_status}\n"
 
-        if context_data:
-            new_content = f"{new_content.rstrip()}\n- context_data: {context_data}\n"
+        if sanitized_context:
+            new_content = (
+                f"{new_content.rstrip()}\n- context_data: {sanitized_context}\n"
+            )
 
-        if status == "dismissed":
+        if sanitized_status == "dismissed":
             note.metadata.recommendation_state = "quarantined"
-        elif status == "expired":
+        elif sanitized_status == "expired":
             note.metadata.recommendation_state = "penalized"
 
         updated = self.vault.upsert_managed(note.metadata, new_content)

@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import re
 from datetime import UTC, date, datetime
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, Field, ValidationInfo, field_validator
+
+_SPACE_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
 
 NoteType = Literal[
     "project",
@@ -163,6 +166,19 @@ class NoteMetadata(BaseModel):
     knowledge_level: KnowledgeLevel = "example"
     pattern_key: str = ""
     scope: KnowledgeScope = Field(default_factory=KnowledgeScope)
+
+    @field_validator("space_id")
+    @classmethod
+    def validate_space_id(cls, value: str) -> str:
+        """Prevent path traversal and invalid characters in space_id."""
+        cleaned = value.strip()
+        if ".." in cleaned or "/" in cleaned or "\\" in cleaned:
+            raise ValueError(f"Invalid space_id '{value}': path separators forbidden.")
+        if not _SPACE_ID_RE.match(cleaned):
+            raise ValueError(
+                f"Invalid space_id '{value}': must match {_SPACE_ID_RE.pattern}."
+            )
+        return cleaned
 
 
 class VaultNote(BaseModel):

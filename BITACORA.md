@@ -27,7 +27,7 @@ Registro incremental de checkpoints, resultados de verificación y bloqueos exte
 
 - [x] **Phase 0** — Read-only assessment, scorecard, matrix, legacy debt inventory, and plan
 - [x] **Loop 1** — Guardrails & Schema Lock (`186 passed in 3.04s`, 0 lint/mypy/bandit issues)
-- [ ] **Loop 2** — Hardening & Security
+- [x] **Loop 2** — Hardening & Security (`197 passed in 3.39s`, 0 lint/mypy/bandit issues; removed PII migration script, pure ASGI `/mcp` auth/CSP/CSRF/request_id, `space_id` traversal lock, ACL enforcement, pre-sanitization, expanded sanitizer, asset store containment)
 - [ ] **Loop 3** — Memory Engine & Resilience
 - [ ] **Loop 4** — MCP & CLI Professionalism
 - [ ] **Loop 5** — Quality Gates & Observability
