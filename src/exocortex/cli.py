@@ -160,6 +160,34 @@ def sync(
 
 
 @app.command()
+def curate(
+    apply: Annotated[
+        bool,
+        typer.Option("--apply/--dry-run", help="Persist curated states and titles."),
+    ] = False,
+) -> None:
+    """Autonomously score, retitle, promote, or archive Vault notes."""
+    from exocortex.curator import curate_vault
+
+    summary = curate_vault(_service(), apply=apply)
+    _emit_response("ok", "curate", summary)
+
+
+@app.command("reconcile-orphans")
+def reconcile_orphans(
+    apply: Annotated[
+        bool,
+        typer.Option("--apply/--dry-run", help="Delete orphan Neo4j nodes."),
+    ] = False,
+) -> None:
+    """Find or prune Neo4j Note nodes missing from the canonical Vault."""
+    from exocortex.dashboard_ops import reconcile_neo4j_orphans
+
+    summary = reconcile_neo4j_orphans(_service(), dry_run=not apply)
+    _emit_response("ok", "reconcile-orphans", summary)
+
+
+@app.command()
 def search(
     query: Annotated[str, typer.Argument()],
     space: Annotated[str | None, typer.Option()] = None,

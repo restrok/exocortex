@@ -77,7 +77,7 @@ def test_get_many_scans_the_vault_once(tmp_path: Path, monkeypatch) -> None:
     found = vault.get_many([str(note.metadata.id) for note in notes])
 
     assert set(found) == {str(note.metadata.id) for note in notes}
-    assert scan_count == 1
+    assert scan_count == 0
 
 
 def test_iter_notes_multi_spaces(tmp_path: Path) -> None:

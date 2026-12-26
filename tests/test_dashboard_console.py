@@ -201,6 +201,51 @@ def test_knowledge_graph_vault_fallback_and_privacy(
     assert "Personal Secret" not in titles
     assert len(graph["edges"]) == 1
     assert graph["edges"][0]["relation"] == "LINKS_TO"
+    assert "available_topics" in graph
+
+
+def test_note_detail_and_debug_timings_and_vault_get_many_cache(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """Note inspector enforces privacy, debugger emits timings, get_many is O(k)."""
+    from exocortex.dashboard_ops import get_note_detail
+
+    service = _seed_console_service(tmp_path)
+    notes = list(service.vault.iter_notes())
+    work_note = next(n for n in notes if n.metadata.space_id == "work")
+    personal_note = next(n for n in notes if n.metadata.space_id == "personal-fsirio")
+
+    assert get_note_detail(service, str(work_note.metadata.id)) is not None
+    assert get_note_detail(service, str(personal_note.metadata.id)) is None
+    assert (
+        get_note_detail(service, str(personal_note.metadata.id), include_personal=True)
+        is not None
+    )
+
+    # Warm-cache Vault.get_many must NOT call iter_notes again
+    def _fail_scan(*args, **kwargs):
+        raise AssertionError("iter_notes should not be called on warm cache")
+
+    monkeypatch.setattr(service.vault, "iter_notes", _fail_scan)
+    hydrated = service.vault.get_many([str(work_note.metadata.id)])
+    assert str(work_note.metadata.id) in hydrated
+
+    class FastStore:
+        def search_fulltext(self, *args, **kwargs):
+            return []
+
+        def search_vector(self, *args, **kwargs):
+            return []
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(service, "_graph_store", lambda: FastStore())
+    monkeypatch.setattr(service.vault, "iter_notes", lambda **kwargs: notes)
+    trace = debug_hybrid_search(service, "Circuit Breaker")
+    assert "timings_ms" in trace
+    assert "total_ms" in trace["timings_ms"]
 
 
 def test_dashboard_ui_hardening_redaction_and_xss(tmp_path: Path) -> None:
@@ -250,10 +295,25 @@ def test_console_api_routes_enforce_auth(tmp_path: Path) -> None:
             assert (
                 await client.post("/api/debug/search", json={"query": "test"})
             ).status_code == 401
+            assert (
+                await client.post("/api/admin/curate", json={"apply": False})
+            ).status_code == 401
+            assert (
+                await client.post(
+                    "/api/admin/reconcile-orphans", json={"dry_run": True}
+                )
+            ).status_code == 401
 
             headers = {"Authorization": "Bearer console-secret"}
             assert (await client.get("/api/triage", headers=headers)).status_code == 200
             assert (await client.get("/api/graph", headers=headers)).status_code == 200
+            assert (
+                await client.post(
+                    "/api/admin/curate",
+                    headers=headers,
+                    json={"apply": False},
+                )
+            ).status_code == 200
             dbg = await client.post(
                 "/api/debug/search",
                 headers=headers,

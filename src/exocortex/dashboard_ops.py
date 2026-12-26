@@ -1,4 +1,4 @@
-"""Operational console backend: triage queue, search debugger, and real graph."""
+"""Operational console backend: triage queue, note inspector, and mutations."""
 
 from __future__ import annotations
 
@@ -7,36 +7,23 @@ from datetime import UTC, datetime, timedelta
 from difflib import SequenceMatcher
 from typing import Any
 
+from exocortex.curator import clean_note_body, curate_vault
+from exocortex.dashboard_debug import debug_hybrid_search
 from exocortex.dashboard_graph import get_knowledge_graph
-from exocortex.models import AnswerMode, SearchResult, VaultNote
-from exocortex.service import (
-    BrainService,
-    _analyze_query,
-    _annotate_scope,
-    _annotate_search_result,
-    _context_result_matches_query,
-    _effective_labels,
-    _entity_scope_mismatch,
-    _excerpt,
-    _fallback_result_matches_query,
-    _fuse_results,
-    _generic_result_matches_query,
-    _literal_anchor_query,
-    _non_empty_scope,
-    _note_actions,
-    _pattern_matches_query,
-    _scope_matches,
-    _tokens,
-)
+from exocortex.models import VaultNote
+from exocortex.service import BrainService
 
 __all__ = [
     "archive_note",
+    "curate_vault",
     "debug_hybrid_search",
     "delete_note",
     "edit_note_tags",
     "get_knowledge_graph",
+    "get_note_detail",
     "get_triage_queue",
     "promote_note",
+    "reconcile_neo4j_orphans",
 ]
 
 _STALE_TASK_DAYS = 30
@@ -147,14 +134,16 @@ def get_triage_queue(
     service: BrainService,
     *,
     state: str | None = None,
+    q: str | None = None,
     include_personal: bool = False,
     include_obsolete_tasks: bool = True,
     limit: int = 100,
     offset: int = 0,
 ) -> dict[str, Any]:
-    """Return filterable triage queue for quarantined, penalized, superseded, tasks."""
+    """Return filterable triage queue with clean previews and search."""
     bounded_limit = max(1, min(limit, 250))
     bounded_offset = max(0, offset)
+    query_lower = (q or "").strip().lower()
     notes = _visible_notes(service, include_personal=include_personal)
     duplicate_map = _detect_duplicate_tasks(notes)
     stale_cutoff = datetime.now(UTC) - timedelta(days=_STALE_TASK_DAYS)
@@ -187,7 +176,18 @@ def get_triage_queue(
                 continue
             if state != "obsolete_task" and note.metadata.recommendation_state != state:
                 continue
-        preview = note.content.strip().replace("\n", " ")
+        preview = clean_note_body(note.content)
+        if query_lower:
+            haystack = " ".join(
+                [
+                    note.metadata.title,
+                    preview[:300],
+                    reason,
+                    " ".join(note.metadata.labels),
+                ]
+            ).lower()
+            if query_lower not in haystack:
+                continue
         items.append(
             {
                 "id": str(note.metadata.id),
@@ -204,7 +204,7 @@ def get_triage_queue(
                 "updated_at": note.metadata.updated_at.isoformat(),
                 "reason": reason,
                 "duplicate_of": duplicate_of,
-                "preview": (preview[:160] + "...") if len(preview) > 160 else preview,
+                "preview": (preview[:220] + "...") if len(preview) > 220 else preview,
             }
         )
 
@@ -230,6 +230,61 @@ def get_triage_queue(
 def _sync_note_projection(service: BrainService, note: VaultNote) -> bool:
     """Sync one updated Vault note to Neo4j best-effort."""
     return service._sync_projection(note)  # pylint: disable=protected-access
+
+
+def get_note_detail(
+    service: BrainService,
+    note_id: str,
+    *,
+    include_personal: bool = False,
+) -> dict[str, Any] | None:
+    """Return full readable note details for the console inspector."""
+    note = service.vault.get(note_id)
+    if note is None:
+        return None
+    if not include_personal and note.metadata.space_id.startswith("personal"):
+        return None
+    body = note.content.replace("<!-- codex-brain:managed:start -->", "").replace(
+        "<!-- codex-brain:managed:end -->", ""
+    )
+    return {
+        "id": str(note.metadata.id),
+        "title": note.metadata.title,
+        "type": note.metadata.type,
+        "space_id": note.metadata.space_id,
+        "state": note.metadata.recommendation_state,
+        "confidence": round(note.metadata.confidence, 2),
+        "evidence_status": note.metadata.evidence_status,
+        "extraction_status": note.metadata.extraction_status,
+        "superseded_by": note.metadata.superseded_by,
+        "labels": note.metadata.labels,
+        "manual_labels": note.metadata.manual_labels,
+        "claim_count": len(note.metadata.claims),
+        "updated_at": note.metadata.updated_at.isoformat(),
+        "content": body.strip(),
+    }
+
+
+def reconcile_neo4j_orphans(
+    service: BrainService,
+    *,
+    dry_run: bool = True,
+) -> dict[str, Any]:
+    """Find or prune Neo4j Note nodes absent from the canonical Vault."""
+    valid_ids = {str(n.metadata.id) for n in service.vault.iter_notes()}
+    store = service._graph_store()  # pylint: disable=protected-access
+    try:
+        if hasattr(store, "find_and_prune_orphans"):
+            return store.find_and_prune_orphans(valid_ids, dry_run=dry_run)
+        return {
+            "dry_run": dry_run,
+            "orphan_count": 0,
+            "deleted_count": 0,
+            "samples": [],
+        }
+    finally:
+        if hasattr(store, "close"):
+            store.close()
 
 
 def promote_note(service: BrainService, note_id: str) -> dict[str, Any] | None:
@@ -320,223 +375,4 @@ def edit_note_tags(
         "manual_labels": note.metadata.manual_labels,
         "labels": note.metadata.labels,
         "synced": synced,
-    }
-
-
-def debug_hybrid_search(
-    service: BrainService,
-    query: str,
-    *,
-    space_id: str | None = None,
-    allowed_spaces: list[str] | None = None,
-    answer_mode: AnswerMode = "conservative",
-    limit: int = 20,
-) -> dict[str, Any]:
-    """Run Exocortex hybrid retrieval and explain why every candidate entered or not."""
-    bounded_limit = max(1, min(limit, 50))
-    sanitized = service.sanitizer.sanitize(query)
-    if service.sanitizer.contains_prompt_injection(query) or sanitized.findings:
-        return {
-            "query": query,
-            "status": "abstained",
-            "abstention_reason": "query_rejected_by_sanitizer",
-            "embedding_model": service.settings.embedding_model,
-            "embedding_degraded": False,
-            "answer_mode": answer_mode,
-            "candidates": [],
-        }
-    sanitized_query = sanitized.text
-    analysis = _analyze_query(sanitized_query)
-    tokens = set(_tokens(sanitized_query))
-    query_labels = set(service.labels.canonicalize(list(tokens)))
-    generic_query = (
-        analysis.mode in {"general", "exploratory"}
-        and not analysis.actions
-        and not _non_empty_scope(analysis.scope)
-    )
-    eff_spaces = (
-        allowed_spaces
-        if allowed_spaces is not None
-        else ([space_id] if space_id else None)
-    )
-
-    lexical_results: list[SearchResult] = []
-    semantic_results: list[SearchResult] = []
-    raw_graph_hops: dict[str, int] = {}
-    degraded = False
-
-    store = None
-    try:
-        try:
-            store = service._graph_store()  # pylint: disable=protected-access
-            lexical_results = store.search_fulltext(
-                sanitized_query,
-                space_id=space_id,
-                limit=50,
-                allowed_spaces=eff_spaces,
-            )
-            for item in lexical_results:
-                raw_graph_hops[item.note_id] = round(item.graph_score)
-        except Exception:  # pylint: disable=broad-except
-            degraded = True
-            lexical_results = service._lexical_search(  # pylint: disable=protected-access
-                sanitized_query,
-                space_id=space_id,
-                limit=50,
-                allowed_spaces=eff_spaces,
-            )
-
-        literal_query = _literal_anchor_query(analysis)
-        if not lexical_results or literal_query:
-            vault_lex = service._lexical_search(  # pylint: disable=protected-access
-                literal_query or sanitized_query,
-                space_id=space_id,
-                limit=50,
-                allowed_spaces=eff_spaces,
-            )
-            known = {r.note_id for r in lexical_results}
-            lexical_results.extend(r for r in vault_lex if r.note_id not in known)
-
-        try:
-            emb = service.gateway.embed(
-                sanitized_query,
-                timeout_seconds=service.settings.search_embedding_timeout_seconds,
-            )
-            if store is None:
-                store = service._graph_store()  # pylint: disable=protected-access
-            semantic_results = store.search_vector(
-                emb,
-                space_id=space_id,
-                limit=50,
-                allowed_spaces=eff_spaces,
-            )
-            for item in semantic_results:
-                raw_graph_hops[item.note_id] = max(
-                    raw_graph_hops.get(item.note_id, 0),
-                    round(item.graph_score),
-                )
-        except Exception:  # pylint: disable=broad-except
-            degraded = True
-    finally:
-        if store is not None and hasattr(store, "close"):
-            store.close()
-
-    ranked = _fuse_results(lexical_results, semantic_results, tokens, query_labels)
-    notes_by_id = service.vault.get_many([r.note_id for r in ranked])
-    candidates: list[dict[str, Any]] = []
-    for result in ranked:
-        note = notes_by_id.get(result.note_id)
-        reasons: list[str] = []
-        bucket = "excluded"
-        included = False
-        if note is None:
-            reasons.append("missing_in_vault")
-        else:
-            result.title = note.metadata.title
-            result.note_type = note.metadata.type
-            result.space_id = note.metadata.space_id
-            result.labels = _effective_labels(note)
-            result.evidence_status = note.metadata.evidence_status
-            result.recommendation_state = note.metadata.recommendation_state
-            result.confidence = note.metadata.confidence
-            result.excerpt = _excerpt(note.content, tokens)
-            result.claims = note.metadata.claims
-            result.actions = _note_actions(note)
-            _annotate_search_result(result, note, analysis)
-            _annotate_scope(result, note, analysis)
-            if _entity_scope_mismatch(note, analysis):
-                result.scope_match = "mismatch"
-                result.scope_fit_score = 0.25
-            result.score = round(
-                result.score
-                * (
-                    0.75
-                    + 0.15 * result.scope_fit_score
-                    + 0.10 * result.abstraction_fit_score
-                ),
-                6,
-            )
-            if note.metadata.superseded_by:
-                reasons.append("superseded")
-            elif note.metadata.recommendation_state == "quarantined":
-                reasons.append("quarantined_excluded")
-            elif not note.content.strip():
-                reasons.append("empty_content")
-            elif not _scope_matches(
-                note,
-                analysis,
-                project_id=None,
-                repository_id=None,
-                query_labels=query_labels,
-            ):
-                reasons.append("scope_filter_mismatch")
-            elif result.scope_match == "mismatch":
-                reasons.append("entity_scope_mismatch")
-            elif result.score < 0.45:
-                reasons.append("below_threshold_0.45")
-            elif result.verification_status == "candidate":
-                if answer_mode == "exploration":
-                    bucket = "candidate"
-                    included = True
-                    reasons.append("semantic_only_candidate_in_exploration")
-                else:
-                    reasons.append("semantic_only_excluded_in_conservative_mode")
-            elif result.claim_support == "contradictory":
-                bucket = "contradictory"
-                reasons.append("contradictory_evidence")
-            elif result.claim_support == "direct" or (
-                generic_query
-                and (
-                    (
-                        result.knowledge_level == "pattern"
-                        and _pattern_matches_query(result, analysis, query_labels)
-                    )
-                    or (
-                        _generic_result_matches_query(result, analysis, query_labels)
-                        and _fallback_result_matches_query(
-                            result, analysis, query_labels
-                        )
-                    )
-                )
-            ):
-                bucket = "data"
-                included = True
-                reasons.append("direct_verified_match")
-            elif _context_result_matches_query(result, analysis, query_labels):
-                bucket = "context_related"
-                included = True
-                reasons.append("context_only_related")
-            else:
-                reasons.append("insufficient_direct_claim_support")
-
-        candidates.append(
-            {
-                "note_id": result.note_id,
-                "title": result.title,
-                "type": result.note_type,
-                "space_id": result.space_id,
-                "state": result.recommendation_state,
-                "semantic_score": round(result.semantic_score, 4),
-                "lexical_score": round(result.lexical_score, 4),
-                "rrf_score": round(result.rrf_score, 4),
-                "graph_score": round(result.graph_score, 4),
-                "graph_hops": raw_graph_hops.get(result.note_id, 0),
-                "final_score": round(result.score, 4),
-                "claim_support": result.claim_support,
-                "verification_status": result.verification_status,
-                "included": included,
-                "bucket": bucket,
-                "reasons": reasons,
-            }
-        )
-
-    candidates.sort(key=lambda item: item["final_score"], reverse=True)
-    return {
-        "query": sanitized_query,
-        "status": "degraded" if degraded else "ok",
-        "embedding_model": service.settings.embedding_model,
-        "embedding_degraded": degraded,
-        "answer_mode": answer_mode,
-        "query_mode": analysis.mode,
-        "candidates": candidates[:bounded_limit],
     }
