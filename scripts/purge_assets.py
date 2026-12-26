@@ -41,6 +41,8 @@ def purge_assets(
     conn = sqlite3.connect(str(db_path))
     conn.row_factory = sqlite3.Row
     try:
+        root_resolved = root.resolve()
+        meta_resolved = (root / ".meta").resolve()
         rows = conn.execute(query, params).fetchall()
         for row in rows:
             asset_id = row["asset_id"]
@@ -54,12 +56,20 @@ def purge_assets(
             }
 
             if not dry_run:
-                if file_path.is_file():
-                    try:
-                        file_path.unlink()
-                        info["file_deleted"] = True
-                    except OSError as err:
-                        info["error"] = str(err)
+                if file_path.is_symlink():
+                    info["error"] = "refused_symlink"
+                else:
+                    resolved_file = file_path.resolve()
+                    if not resolved_file.is_relative_to(
+                        root_resolved
+                    ) or resolved_file.is_relative_to(meta_resolved):
+                        info["error"] = "refused_path_traversal"
+                    elif resolved_file.is_file():
+                        try:
+                            resolved_file.unlink()
+                            info["file_deleted"] = True
+                        except OSError as err:
+                            info["error"] = str(err)
                 conn.execute("DELETE FROM assets WHERE asset_id = ?", (asset_id,))
 
             purged.append(info)

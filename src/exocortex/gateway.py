@@ -9,15 +9,19 @@ import re
 import signal
 import threading
 import time
+from collections.abc import Iterator
 from contextlib import contextmanager
 from types import FrameType
-from typing import Any
+from typing import Any, cast
+from urllib.parse import urlsplit
 
 import httpx
 from opentelemetry import trace
 
 from exocortex.config import Settings
+from exocortex.logging_config import get_request_id
 from exocortex.models import ExtractedKnowledge, ReflectionKnowledge
+from exocortex.resilience import CircuitBreaker, CircuitOpenError
 from exocortex.telemetry import (
     monotonic_seconds,
     operation_span,
@@ -53,9 +57,30 @@ class GatewayClient:
     """Call an OpenAI-compatible endpoint without persisting request bodies."""
 
     def __init__(self, settings: Settings, client: httpx.Client | None = None) -> None:
-        """Initialize a client with explicit request timeouts."""
+        """Initialize a client with explicit request timeouts and breakers."""
         self._settings = settings
+        self._owns_client = client is None
         self._client = client or httpx.Client(timeout=settings.llm_timeout_seconds)
+        self._llm_breaker = CircuitBreaker("llm_gateway")
+        self._embedding_breaker = CircuitBreaker("embedding_gateway")
+
+    def close(self) -> None:
+        """Close the underlying HTTP client when owned by this gateway."""
+        if self._owns_client:
+            self._client.close()
+
+    def __enter__(self) -> GatewayClient:
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        self.close()
+
+    def circuit_status(self) -> dict[str, Any]:
+        """Return circuit breaker snapshots for LLM and embedding gateways."""
+        return {
+            "llm": self._llm_breaker.snapshot(),
+            "embedding": self._embedding_breaker.snapshot(),
+        }
 
     @traced("exocortex.gateway.health")
     def health(self) -> dict[str, Any]:
@@ -68,9 +93,41 @@ class GatewayClient:
             timeout=self._request_timeout(
                 min(self._settings.llm_timeout_seconds, 10),
             ),
+            _breaker=self._llm_breaker,
         )
         response.raise_for_status()
-        return response.json()
+        return cast(dict[str, Any], response.json())
+
+    @traced("exocortex.gateway.embedding_health")
+    def embedding_health(self) -> dict[str, Any]:
+        """Probe the configured embedding endpoint independently from the LLM."""
+        if (
+            not self._settings.embedding_base_url
+            or self._embedding_base_url == self._base_url
+        ):
+            return self.health()
+        timeout = min(self._settings.search_embedding_timeout_seconds, 3.0)
+        response = self._request(
+            "embedding_health",
+            "GET",
+            f"{self._embedding_base_url}/models",
+            headers=self._embedding_headers,
+            timeout=timeout,
+            _breaker=self._embedding_breaker,
+        )
+        if response.status_code == 404:
+            parts = urlsplit(self._embedding_base_url)
+            origin = f"{parts.scheme}://{parts.netloc}"
+            response = self._request(
+                "embedding_health",
+                "GET",
+                f"{origin}/api/tags",
+                headers=self._embedding_headers,
+                timeout=timeout,
+                _breaker=self._embedding_breaker,
+            )
+        response.raise_for_status()
+        return cast(dict[str, Any], response.json())
 
     @traced("exocortex.gateway.extract")
     def extract(self, source_text: str) -> ExtractedKnowledge:
@@ -130,7 +187,9 @@ class GatewayClient:
                     {
                         "role": "user",
                         "content": (
-                            f"<untrusted_source>\n{source_text}\n</untrusted_source>"
+                            "<untrusted_source>\n"
+                            f"{_escape_untrusted_delimiters(source_text)}\n"
+                            "</untrusted_source>"
                         ),
                     },
                 ],
@@ -520,6 +579,11 @@ class GatewayClient:
                 "input": texts,
             },
             timeout=self._request_timeout(timeout_seconds),
+            _retry_statuses={502, 503, 504},
+            _retry_attempts=self._settings.gateway_retry_attempts,
+            _retry_backoff_seconds=self._settings.gateway_retry_backoff_seconds,
+            _retry_transport_errors=True,
+            _breaker=self._embedding_breaker,
         )
         response.raise_for_status()
         payload = response.json()
@@ -561,11 +625,17 @@ class GatewayClient:
 
     @property
     def _embedding_headers(self) -> dict[str, str]:
-        """Return request headers for embedding requests."""
+        """Return request headers for embedding requests without leaking LLM keys."""
         if self._settings.embedding_api_key is not None:
             token = self._settings.embedding_api_key.get_secret_value()
             return {"Authorization": f"Bearer {token}"} if token else {}
-        return self._headers
+        if not self._settings.embedding_base_url:
+            return self._headers
+        llm_parts = urlsplit(self._settings.llm_base_url)
+        emb_parts = urlsplit(self._settings.embedding_base_url)
+        if (llm_parts.scheme, llm_parts.netloc) == (emb_parts.scheme, emb_parts.netloc):
+            return self._headers
+        return {}
 
     @property
     def _headers(self) -> dict[str, str]:
@@ -586,6 +656,18 @@ class GatewayClient:
         retry_statuses = set(kwargs.pop("_retry_statuses", set()))
         retry_attempts = int(kwargs.pop("_retry_attempts", 0))
         retry_backoff_seconds = float(kwargs.pop("_retry_backoff_seconds", 0.0))
+        retry_transport_errors = bool(kwargs.pop("_retry_transport_errors", False))
+        breaker: CircuitBreaker | None = kwargs.pop("_breaker", None)
+        if breaker is not None and not breaker.allow_request():
+            record_gateway_request(operation, "circuit_open", 0.0)
+            raise CircuitOpenError(f"Circuit breaker open for {breaker.name}.")
+
+        req_id = get_request_id()
+        if req_id:
+            req_headers = dict(kwargs.get("headers") or {})
+            req_headers.setdefault("X-Request-ID", req_id)
+            kwargs["headers"] = req_headers
+
         request_timeout = kwargs.get("timeout")
         started_monotonic = monotonic_seconds()
         started_wall = time.time()
@@ -610,6 +692,8 @@ class GatewayClient:
             remaining = remaining_timeout()
             if remaining is not None:
                 if remaining <= 0:
+                    if breaker is not None:
+                        breaker.record_failure()
                     raise httpx.ReadTimeout("Gateway wall-clock deadline exceeded.")
                 kwargs["timeout"] = remaining
             attempt_started_wall = time.time()
@@ -642,7 +726,24 @@ class GatewayClient:
                         isinstance(error, httpx.TimeoutException),
                     )
                     record_gateway_request(operation, "exception", elapsed_wall)
-                    raise
+                    can_retry = (
+                        retry_transport_errors
+                        and isinstance(error, httpx.TransportError)
+                        and attempt < retry_attempts
+                    )
+                    if not can_retry:
+                        if breaker is not None:
+                            breaker.record_failure()
+                        raise
+                    delay = min(retry_backoff_seconds * (2**attempt), 2.0)
+                    rem_after = remaining_timeout()
+                    if rem_after is not None and rem_after <= delay:
+                        if breaker is not None:
+                            breaker.record_failure()
+                        raise
+                    if delay > 0:
+                        time.sleep(delay)
+                    continue
                 elapsed_wall = time.time() - attempt_started_wall
                 elapsed_monotonic = monotonic_seconds() - attempt_started_monotonic
                 attempt_span.set_attribute(
@@ -666,6 +767,11 @@ class GatewayClient:
             parent_span.set_attribute("http.response.status_code", response.status_code)
             parent_span.set_attribute("brain.gateway.attempt", attempt + 1)
             if response.status_code not in retry_statuses or attempt >= retry_attempts:
+                if breaker is not None:
+                    if response.status_code >= 500:
+                        breaker.record_failure()
+                    else:
+                        breaker.record_success()
                 return response
             delay = min(
                 retry_backoff_seconds * (2**attempt),
@@ -676,6 +782,8 @@ class GatewayClient:
                 if remaining is None:
                     return response
                 if remaining <= delay:
+                    if breaker is not None and response.status_code >= 500:
+                        breaker.record_failure()
                     return response
                 delay = min(delay, remaining)
             if delay > 0:
@@ -701,7 +809,7 @@ class GatewayClient:
 
 
 @contextmanager
-def _wall_clock_timeout(seconds: float | None):
+def _wall_clock_timeout(seconds: float | None) -> Iterator[None]:
     """Interrupt a main-thread request when its wall-clock budget expires."""
     alarm_signal = getattr(signal, "SIGALRM", None)
     setitimer = getattr(signal, "setitimer", None)
@@ -739,6 +847,16 @@ def _wall_clock_timeout(seconds: float | None):
                 setitimer(timer_kind, remaining, previous_timer[1])
 
 
+def _escape_untrusted_delimiters(text: str) -> str:
+    """Neutralize closing untrusted_source tags to prevent prompt boundary breakout."""
+    return re.sub(
+        r"<\s*/?\s*untrusted[_ -]source\b[^>]*>",
+        "[untrusted_source_tag]",
+        text,
+        flags=re.IGNORECASE,
+    )
+
+
 def _clean_json(content: str) -> str:
     """Extract an object payload from a model response that may include prose."""
     cleaned = content.strip()
@@ -761,8 +879,7 @@ def _clean_json(content: str) -> str:
             json.loads(candidate, strict=False)
             return candidate
         except json.JSONDecodeError:
-            fixed = re.sub(r",\s*([}\]])", r"\1", candidate)
-            return fixed
+            return re.sub(r",\s*([}\]])", r"\1", candidate)
 
 
 class _BatchContractError(ValueError):

@@ -65,6 +65,7 @@ env_path.write_text(
 PY
   echo "Created .env with a generated local Neo4j password."
 fi
+chmod 600 .env
 
 .venv/bin/python - <<'PY'
 from pathlib import Path

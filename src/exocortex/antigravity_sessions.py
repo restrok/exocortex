@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from exocortex.ingest import SourceRecord
+from exocortex.sanitize import Sanitizer
 
 _STOP_WORDS = {
     "about",
@@ -411,11 +412,11 @@ def _path_mtime_date(path: Path) -> date:
 def _cosine_similarity(vec_a: list[float], vec_b: list[float]) -> float:
     """Compute cosine similarity between two float vectors."""
     dot = sum(a * b for a, b in zip(vec_a, vec_b, strict=False))
-    norm_a = sum(a * a for a in vec_a) ** 0.5
-    norm_b = sum(b * b for b in vec_b) ** 0.5
+    norm_a = float(sum(a * a for a in vec_a) ** 0.5)
+    norm_b = float(sum(b * b for b in vec_b) ** 0.5)
     if norm_a == 0.0 or norm_b == 0.0:
         return 0.0
-    return dot / (norm_a * norm_b)
+    return float(dot / (norm_a * norm_b))
 
 
 def _segment_turns(
@@ -433,8 +434,9 @@ def _segment_turns(
     turn_embeddings: dict[int, list[float]] = {}
     if gateway and hasattr(gateway, "embed_batch"):
         try:
+            sanitizer = Sanitizer()
             texts_to_embed = [
-                turn.text[:400]
+                sanitizer.sanitize(turn.text).text[:400]
                 for turn in turns
                 if turn.role in ("user", "assistant") or turn.is_intent_shift
             ]
@@ -449,6 +451,7 @@ def _segment_turns(
         except Exception:
             turn_embeddings = {}
 
+    last_embedded_idx: int | None = None
     for turn_idx, turn in enumerate(turns):
         turn_chars = len(turn.text)
         should_cut = False
@@ -458,10 +461,10 @@ def _segment_turns(
             if turn.role == "user" and turn.is_intent_shift:
                 should_cut = True
 
-            # 2. Semantic drift valley
-            elif turn_idx in turn_embeddings and (turn_idx - 1) in turn_embeddings:
+            # 2. Semantic drift valley (compare against last embedded turn)
+            elif turn_idx in turn_embeddings and last_embedded_idx is not None:
                 sim = _cosine_similarity(
-                    turn_embeddings[turn_idx - 1],
+                    turn_embeddings[last_embedded_idx],
                     turn_embeddings[turn_idx],
                 )
                 if sim < 0.60 and current_chars >= _TARGET_WINDOW_CHARS:
@@ -489,6 +492,8 @@ def _segment_turns(
 
         current_segment.append(turn)
         current_chars += turn_chars
+        if turn_idx in turn_embeddings:
+            last_embedded_idx = turn_idx
 
     if current_segment:
         segments.append(current_segment)
@@ -504,10 +509,15 @@ def _segment_messages(
 
 
 def _render_segment(segment: list[AntigravityTurn]) -> str:
-    """Format an experience segment as readable Markdown dialog."""
+    """Format an experience segment as readable Markdown dialog with event markers."""
     lines: list[str] = []
     for turn in segment:
-        lines.append(f"### {turn.role.capitalize()}\n{turn.text}\n")
+        event_tag = (
+            f"event={turn.event_start}"
+            if turn.event_start == turn.event_end
+            else f"event={turn.event_start}-{turn.event_end}"
+        )
+        lines.append(f"### {turn.role.capitalize()} ({event_tag})\n{turn.text}\n")
     return "\n".join(lines).strip()
 
 

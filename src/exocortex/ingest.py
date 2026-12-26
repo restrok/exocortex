@@ -931,6 +931,10 @@ def is_trivial_content(content: str) -> bool:
 
 def _safe_error_detail(error: Exception) -> str:
     """Return bounded non-sensitive extraction error context for logs."""
+    if isinstance(error, httpx.HTTPStatusError):
+        return f"{error.__class__.__name__}:{error.response.status_code}"
+    if isinstance(error, httpx.HTTPError):
+        return error.__class__.__name__
     detail = str(error).replace("\n", " ").strip()
     return detail[:240] or "none"
 

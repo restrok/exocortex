@@ -5,16 +5,21 @@ from __future__ import annotations
 import json
 import logging
 import os
+import signal
+import threading
 import time
 from datetime import UTC, date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from exocortex.config import Settings
+from exocortex.logging_config import configure_logging
+from exocortex.resilience import atomic_write_text
 from exocortex.service import BrainService
+from exocortex.telemetry import shutdown_telemetry
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 _LOGGER = logging.getLogger(__name__)
+_STALE_LOCK_SECONDS = 6 * 3600
 
 
 def run_cycle(service: BrainService, settings: Settings) -> dict[str, object]:
@@ -174,25 +179,40 @@ def run_cycle(service: BrainService, settings: Settings) -> dict[str, object]:
 
 
 def main() -> None:
-    """Run the local cycle at the configured hour with missed-run recovery."""
+    """Run the local cycle at the configured hour with graceful shutdown."""
     settings = Settings()
+    configure_logging(fmt=settings.log_format)
+    stop_event = threading.Event()
+
+    def _handle_stop(signum: int, _frame: object) -> None:
+        _LOGGER.info("Shutdown signal received signum=%d", signum)
+        stop_event.set()
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, _handle_stop)
+
     service = BrainService(settings)
-    while True:
-        now = datetime.now(ZoneInfo(settings.timezone))
-        if _should_run(settings.state_dir, now, settings.reflection_hour):
-            lock_path = settings.state_dir / "learning-cycle.lock"
-            if _acquire_lock(lock_path):
-                try:
-                    _LOGGER.info("Starting Codex Brain learning cycle.")
-                    run_cycle(service, settings)
-                    _mark_run(settings.state_dir, now.date())
-                except Exception as error:  # pylint: disable=broad-except
-                    _LOGGER.warning(
-                        "Learning cycle failed: %s", error.__class__.__name__
-                    )
-                finally:
-                    _release_lock(lock_path)
-        time.sleep(60)
+    try:
+        while not stop_event.is_set():
+            now = datetime.now(ZoneInfo(settings.timezone))
+            if _should_run(settings.state_dir, now, settings.reflection_hour):
+                lock_path = settings.state_dir / "learning-cycle.lock"
+                if _acquire_lock(lock_path):
+                    try:
+                        _LOGGER.info("Starting Exocortex learning cycle.")
+                        run_cycle(service, settings)
+                        _mark_run(settings.state_dir, now.date())
+                    except Exception as error:  # pylint: disable=broad-except
+                        _LOGGER.warning(
+                            "Learning cycle failed: %s", error.__class__.__name__
+                        )
+                    finally:
+                        _release_lock(lock_path)
+            stop_event.wait(60)
+    finally:
+        if hasattr(service, "close"):
+            service.close()
+        shutdown_telemetry()
 
 
 def _should_run(state_dir: Path, now: datetime, hour: int) -> bool:
@@ -207,19 +227,21 @@ def _should_run(state_dir: Path, now: datetime, hour: int) -> bool:
 
 
 def _mark_run(state_dir: Path, run_date: date) -> None:
-    """Record the local date only after a successful complete cycle."""
-    (state_dir / "last-learning-date").write_text(
-        run_date.isoformat() + "\n", encoding="utf-8"
+    """Record the local date atomically only after a successful complete cycle."""
+    atomic_write_text(
+        state_dir / "last-learning-date",
+        run_date.isoformat() + "\n",
+        encoding="utf-8",
     )
 
 
 def _save_run_status(settings: Settings, status: dict[str, object]) -> None:
-    """Persist a bounded non-sensitive status record for diagnostics."""
-    settings.state_dir.mkdir(parents=True, exist_ok=True)
-    path = settings.state_dir / "learning-status.json"
-    temporary_path = path.with_suffix(".json.tmp")
-    temporary_path.write_text(json.dumps(status, indent=2) + "\n", encoding="utf-8")
-    temporary_path.replace(path)
+    """Persist a bounded non-sensitive status record atomically for diagnostics."""
+    atomic_write_text(
+        settings.state_dir / "learning-status.json",
+        json.dumps(status, indent=2) + "\n",
+        encoding="utf-8",
+    )
 
 
 def _start_phase(
@@ -280,14 +302,52 @@ def _fail_phase(
     _save_run_status(settings, status)
 
 
-def _acquire_lock(path: Path) -> bool:
-    """Acquire a process lock without a third-party dependency."""
+def _is_stale_lock(path: Path) -> bool:
+    """Return whether an existing lock file is orphaned by age or dead PID."""
     try:
-        descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        os.close(descriptor)
-    except FileExistsError:
+        age = time.time() - path.stat().st_mtime
+        if age > _STALE_LOCK_SECONDS:
+            return True
+        raw = path.read_text(encoding="utf-8").strip()
+        if not raw:
+            return False
+        payload = json.loads(raw)
+        pid = payload.get("pid") if isinstance(payload, dict) else None
+        if isinstance(pid, int) and pid > 0:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return True
+            except PermissionError:
+                return False
+    except (OSError, ValueError, json.JSONDecodeError):
         return False
-    return True
+    return False
+
+
+def _acquire_lock(path: Path) -> bool:
+    """Acquire a PID-stamped process lock with stale-lock recovery."""
+    for _ in range(2):
+        try:
+            descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            try:
+                stamp = json.dumps(
+                    {
+                        "pid": os.getpid(),
+                        "started_at": datetime.now(UTC).isoformat(),
+                    }
+                )
+                os.write(descriptor, stamp.encode("utf-8"))
+            finally:
+                os.close(descriptor)
+            return True
+        except FileExistsError:
+            if _is_stale_lock(path):
+                _LOGGER.warning("Recovering stale scheduler lock at %s", path)
+                _release_lock(path)
+                continue
+            return False
+    return False
 
 
 def _release_lock(path: Path) -> None:

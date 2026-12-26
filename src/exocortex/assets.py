@@ -129,7 +129,7 @@ class AssetStore:
         """Create assets directory tree, manifest file, and index DB idempotently."""
         self.root.mkdir(mode=dir_mode, parents=True, exist_ok=True)
         try:
-            os.chmod(self.root, dir_mode)
+            self.root.chmod(dir_mode)
         except OSError:
             pass
 
@@ -137,14 +137,14 @@ class AssetStore:
             cat_dir = self.root / category
             cat_dir.mkdir(mode=dir_mode, parents=True, exist_ok=True)
             try:
-                os.chmod(cat_dir, dir_mode)
+                cat_dir.chmod(dir_mode)
             except OSError:
                 pass
 
         if not self.manifest_path.exists():
             self.manifest_path.touch(mode=file_mode, exist_ok=True)
             try:
-                os.chmod(self.manifest_path, file_mode)
+                self.manifest_path.chmod(file_mode)
             except OSError:
                 pass
 
@@ -171,7 +171,7 @@ class AssetStore:
             conn.commit()
         if self.db_path.exists():
             try:
-                os.chmod(self.db_path, file_mode)
+                self.db_path.chmod(file_mode)
             except OSError:
                 pass
 
@@ -221,19 +221,20 @@ class AssetStore:
                 ) from None
         else:
             root_resolved = self.root.resolve()
-            if category not in self.CATEGORIES:
-                cat_resolved = (root_resolved / category).resolve()
-                if not cat_resolved.is_relative_to(root_resolved):
-                    raise ValueError("Path traversal detected")
+            if category == ".meta" or category.startswith(".meta/"):
+                raise ValueError("Cannot register files directly into .meta.")
+            category_resolved = (root_resolved / category).resolve()
+            if not category_resolved.is_relative_to(root_resolved):
+                raise ValueError("Path traversal detected")
             filename = Path(source.name).name
-            target_dir = self.root / category
+            target_dir = category_resolved
             if relative_subpath:
                 target_dir = target_dir / relative_subpath
             resolved_target_dir = target_dir.resolve()
-            if not resolved_target_dir.is_relative_to(root_resolved):
+            if not resolved_target_dir.is_relative_to(category_resolved):
                 raise ValueError("Path traversal detected")
             target_path = resolved_target_dir / filename
-            if not target_path.resolve().is_relative_to(root_resolved):
+            if not target_path.resolve().is_relative_to(category_resolved):
                 raise ValueError("Path traversal detected")
 
             resolved_target_dir.mkdir(parents=True, exist_ok=True)
@@ -406,6 +407,8 @@ class AssetStore:
             rows = conn.execute(query, params).fetchall()
             expired = [self._row_to_record(row) for row in rows]
 
+            root_resolved = self.root.resolve()
+            meta_resolved = self.meta_dir.resolve()
             purged: list[dict[str, Any]] = []
             for item in expired:
                 file_path = self.root / item.path
@@ -417,12 +420,20 @@ class AssetStore:
                     "file_deleted": False,
                 }
                 if not dry_run:
-                    if file_path.is_file():
-                        try:
-                            file_path.unlink()
-                            item_info["file_deleted"] = True
-                        except OSError as e:
-                            item_info["error"] = str(e)
+                    if file_path.is_symlink():
+                        item_info["error"] = "refused_symlink"
+                    else:
+                        resolved_file = file_path.resolve()
+                        if not resolved_file.is_relative_to(
+                            root_resolved
+                        ) or resolved_file.is_relative_to(meta_resolved):
+                            item_info["error"] = "refused_path_traversal"
+                        elif resolved_file.is_file():
+                            try:
+                                resolved_file.unlink()
+                                item_info["file_deleted"] = True
+                            except OSError as e:
+                                item_info["error"] = str(e)
                     conn.execute(
                         "DELETE FROM assets WHERE asset_id = ?", (item.asset_id,)
                     )

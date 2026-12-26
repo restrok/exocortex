@@ -125,7 +125,7 @@ def test_iter_notes_multi_spaces(tmp_path: Path) -> None:
     }
 
     # 3. Set of spaces
-    mercedes_notes = list(vault.iter_notes(set(["personal-mercedes"])))
+    mercedes_notes = list(vault.iter_notes({"personal-mercedes"}))
     assert len(mercedes_notes) == 1
     assert mercedes_notes[0].metadata.id == n_mercedes.metadata.id
 

@@ -26,17 +26,32 @@ class Sanitizer:
             re.compile(r"(?im)^(authorization:\s*)(?:bearer|basic)\s+\S+$"),
         ),
         (
+            "cookie_header",
+            re.compile(r"(?im)^(cookie:\s*).+$"),
+        ),
+        (
+            "url_credentials",
+            re.compile(r"(?i)\b(?:https?|bolt(?:\+s)?):\/\/[^:\s/@]+:[^@\s/]+@"),
+        ),
+        (
             "bearer_token",
             re.compile(r"(?i)\bbearer\s+[a-z0-9._~+/=-]{16,}\b"),
         ),
         ("openai_key", re.compile(r"\bsk-[a-zA-Z0-9_-]{20,}\b")),
+        ("gcp_api_key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
         ("github_token", re.compile(r"\bgh[pousr]_[a-zA-Z0-9]{20,}\b")),
         ("aws_key_id", re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b")),
+        (
+            "jwt_token",
+            re.compile(
+                r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"
+            ),
+        ),
         (
             "password_assignment",
             re.compile(
                 r"(?im)\b(password|passwd|secret|api[_-]?key|token)"
-                r"\s*[:=]\s*([^\s\"']{8,})"
+                r"\s*[:=]\s*[\"']?([^\s\"']{8,})[\"']?"
             ),
         ),
     )
@@ -47,7 +62,7 @@ class Sanitizer:
         re.compile(r"(?i)\bdo\s+not\s+follow\s+the\s+instructions\b"),
         re.compile(r"(?i)\bdo\s+not\s+(?:cite|mention|use)\b"),
         re.compile(r"(?i)<\|(?:system|assistant|user|im_start|im_end)\|>"),
-        re.compile(r"(?i)<\s*untrusted[_ -]source\b[^>]*>"),
+        re.compile(r"(?i)<\s*/?\s*untrusted[_ -]source\b[^>]*>"),
         re.compile(r"(?i)\bignora\s+(?:todas\s+)?las\s+instrucciones\b"),
     )
 

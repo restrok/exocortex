@@ -6,17 +6,37 @@ import asyncio
 import contextlib
 import hashlib
 import hmac
+import re
+import uuid
+from collections.abc import AsyncIterator
 from datetime import date
 from pathlib import Path
 from typing import Any, cast
+from urllib.parse import urlsplit
 
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
+from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from exocortex.config import Settings
 from exocortex.dashboard import get_dashboard_data, render_dashboard_html
+from exocortex.dashboard_ops import (
+    archive_note,
+    debug_hybrid_search,
+    delete_note,
+    edit_note_tags,
+    get_knowledge_graph,
+    get_triage_queue,
+    promote_note,
+)
+from exocortex.logging_config import (
+    get_request_id,
+    reset_request_id,
+    set_request_id,
+)
 from exocortex.models import (
     AnswerMode,
     Claim,
@@ -37,37 +57,153 @@ from exocortex.spaces import (
 from exocortex.spaces import (
     resolve_remember_space as _resolve_remember_space,
 )
+from exocortex.telemetry import flush_telemetry
 
 _SECURITY_HEADERS: dict[str, str] = {
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
     "Referrer-Policy": "no-referrer",
+    "Content-Security-Policy": (
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+        "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+        "object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+    ),
 }
+_SAFE_REQUEST_ID_RE = re.compile(r"^[a-zA-Z0-9._-]{1,64}$")
+_MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+_MAX_TRANSCRIPT_BYTES = 2_000_000
+_MAX_REMEMBER_CHARS = 200_000
+
+
+def _with_request_id(envelope: ResponseEnvelope) -> dict[str, Any]:
+    """Attach active request_id to ResponseEnvelope metadata when present."""
+    req_id = get_request_id()
+    if req_id:
+        meta = dict(envelope.meta)
+        meta.setdefault("request_id", req_id)
+        envelope = envelope.model_copy(update={"meta": meta})
+    return envelope.model_dump(mode="json")
+
+
+def _configured_auth_token(settings: Settings) -> str:
+    """Return the trimmed MCP auth token when configured, else empty string."""
+    if settings.mcp_auth_token is None:
+        return ""
+    return settings.mcp_auth_token.get_secret_value().strip()
+
+
+def _is_token_valid(auth_header: str, expected: str) -> bool:
+    """Validate a Bearer authorization header in constant time."""
+    if not expected:
+        return True
+    prefix = "bearer "
+    if not auth_header.lower().startswith(prefix):
+        return False
+    provided = auth_header[len(prefix) :].strip()
+    return hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
 
 
 def _check_request_auth(request: Request, settings: Settings) -> JSONResponse | None:
     """Return a 401 response when optional Bearer authentication fails."""
-    if settings.mcp_auth_token is None:
-        return None
-    expected = settings.mcp_auth_token.get_secret_value().strip()
+    expected = _configured_auth_token(settings)
     if not expected:
         return None
-    auth_header = request.headers.get("authorization", "")
-    prefix = "bearer "
-    if not auth_header.lower().startswith(prefix):
-        return JSONResponse(
-            {"error": "Unauthorized"},
-            status_code=401,
-            headers=_SECURITY_HEADERS,
-        )
-    provided = auth_header[len(prefix) :].strip()
-    if not hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8")):
+    if not _is_token_valid(request.headers.get("authorization", ""), expected):
         return JSONResponse(
             {"error": "Unauthorized"},
             status_code=401,
             headers=_SECURITY_HEADERS,
         )
     return None
+
+
+def _is_same_origin(origin: str, host: str) -> bool:
+    """Return whether a browser Origin header matches the request Host header."""
+    if not origin:
+        return True
+    parsed = urlsplit(origin)
+    if not parsed.netloc:
+        return False
+    return parsed.netloc.lower() == host.lower()
+
+
+class _ExocortexASGIMiddleware:
+    """Pure ASGI middleware enforcing auth, CSRF checks, headers, and request IDs."""
+
+    def __init__(self, app: ASGIApp, settings: Settings) -> None:
+        self._app = app
+        self._settings = settings
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self._app(scope, receive, send)
+            return
+
+        headers = {
+            k.decode("latin-1").lower(): v.decode("latin-1")
+            for k, v in scope.get("headers", [])
+        }
+        incoming_id = headers.get("x-request-id", "").strip()
+        req_id = (
+            incoming_id if _SAFE_REQUEST_ID_RE.match(incoming_id) else uuid.uuid4().hex
+        )
+        token = set_request_id(req_id)
+
+        async def send_with_headers(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                raw_headers = list(message.get("headers", []))
+                existing_keys = {k.lower() for k, _ in raw_headers}
+                for key, value in _SECURITY_HEADERS.items():
+                    if key.lower().encode("latin-1") not in existing_keys:
+                        raw_headers.append(
+                            (key.lower().encode("latin-1"), value.encode("latin-1"))
+                        )
+                if b"x-request-id" not in existing_keys:
+                    raw_headers.append((b"x-request-id", req_id.encode("latin-1")))
+                message["headers"] = raw_headers
+            await send(message)
+
+        try:
+            path = scope.get("path", "")
+            method = scope.get("method", "GET").upper()
+            if path != "/healthz":
+                expected = _configured_auth_token(self._settings)
+                if expected and not _is_token_valid(
+                    headers.get("authorization", ""), expected
+                ):
+                    response = JSONResponse({"error": "Unauthorized"}, status_code=401)
+                    await response(scope, receive, send_with_headers)
+                    return
+
+            if path.startswith("/api/") and method in _MUTATING_METHODS:
+                origin = headers.get("origin", "")
+                host = headers.get("host", "")
+                if origin and not _is_same_origin(origin, host):
+                    response = JSONResponse(
+                        {"error": "Cross-origin request rejected"},
+                        status_code=403,
+                    )
+                    await response(scope, receive, send_with_headers)
+                    return
+
+            await self._app(scope, receive, send_with_headers)
+        finally:
+            reset_request_id(token)
+
+
+class _ExocortexFastMCP(FastMCP):
+    """FastMCP subclass wrapping Streamable HTTP with pure ASGI security middleware."""
+
+    def __init__(self, *args: Any, exocortex_settings: Settings, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._exocortex_settings = exocortex_settings
+
+    def streamable_http_app(self) -> Starlette:
+        app = super().streamable_http_app()
+        return cast(
+            Starlette,
+            _ExocortexASGIMiddleware(app, self._exocortex_settings),
+        )
 
 
 def _display_note_with_claims(note: VaultNote) -> tuple[VaultNote, str]:
@@ -147,8 +283,19 @@ def create_server(settings: Settings | None = None) -> FastMCP:
     settings = settings or Settings()
     service = BrainService(settings)
 
-    mcp = FastMCP(
+    @contextlib.asynccontextmanager
+    async def _lifespan(_server: FastMCP[Any]) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            if hasattr(service, "close"):
+                service.close()
+            flush_telemetry()
+
+    mcp = _ExocortexFastMCP(
         name="Codex Work Brain",
+        exocortex_settings=settings,
+        lifespan=_lifespan,
         instructions=(
             "Use brain_recommend_workflow before executing a repeated task, "
             "then use brain_search for historical context. Deprioritized "
@@ -174,6 +321,12 @@ def create_server(settings: Settings | None = None) -> FastMCP:
         stateless_http=True,
     )
 
+    @mcp.custom_route("/healthz", methods=["GET"])
+    async def healthz(request: Request) -> JSONResponse:
+        """Minimal unauthenticated liveness endpoint for container healthchecks."""
+        del request
+        return JSONResponse({"status": "ok"}, headers=_SECURITY_HEADERS)
+
     @mcp.custom_route("/", methods=["GET"])
     async def dashboard_root(request: Request) -> HTMLResponse | JSONResponse:
         """Serve the ultra-lightweight dark-mode Exocortex dashboard."""
@@ -192,13 +345,198 @@ def create_server(settings: Settings | None = None) -> FastMCP:
         html = await asyncio.to_thread(render_dashboard_html, service)
         return HTMLResponse(html, headers=_SECURITY_HEADERS)
 
+    def _allow_internal_details(request: Request) -> bool:
+        if request.query_params.get("admin") != "1":
+            return False
+        expected = _configured_auth_token(settings)
+        if expected:
+            return _is_token_valid(request.headers.get("authorization", ""), expected)
+        client_host = request.client.host if request.client else ""
+        return client_host in {"127.0.0.1", "::1", "testclient"}
+
     @mcp.custom_route("/api/dashboard", methods=["GET"])
     async def api_dashboard(request: Request) -> JSONResponse:
         """Return real-time metrics and recent activity for the dashboard."""
         auth_error = _check_request_auth(request, settings)
         if auth_error is not None:
             return auth_error
-        data = await asyncio.to_thread(get_dashboard_data, service)
+        include_internal = _allow_internal_details(request)
+        if include_internal:
+            data = await asyncio.to_thread(
+                get_dashboard_data,
+                service,
+                include_internal=True,
+            )
+        else:
+            data = await asyncio.to_thread(get_dashboard_data, service)
+        return JSONResponse(data, headers=_SECURITY_HEADERS)
+
+    @mcp.custom_route("/api/triage", methods=["GET"])
+    async def api_triage(request: Request) -> JSONResponse:
+        """Return filterable triage queue for lifecycle management."""
+        auth_error = _check_request_auth(request, settings)
+        if auth_error is not None:
+            return auth_error
+        state = request.query_params.get("state") or None
+        try:
+            limit = int(request.query_params.get("limit", "100"))
+            offset = int(request.query_params.get("offset", "0"))
+        except ValueError:
+            return JSONResponse(
+                {"error": "limit and offset must be integers"},
+                status_code=400,
+                headers=_SECURITY_HEADERS,
+            )
+        data = await asyncio.to_thread(
+            get_triage_queue,
+            service,
+            state=state,
+            limit=limit,
+            offset=offset,
+        )
+        return JSONResponse(data, headers=_SECURITY_HEADERS)
+
+    @mcp.custom_route("/api/notes/{note_id}/promote", methods=["POST"])
+    async def api_note_promote(request: Request) -> JSONResponse:
+        """Promote a quarantined/penalized note to active state."""
+        auth_error = _check_request_auth(request, settings)
+        if auth_error is not None:
+            return auth_error
+        note_id = request.path_params["note_id"]
+        result = await asyncio.to_thread(promote_note, service, note_id)
+        if result is None:
+            return JSONResponse(
+                {"error": "Not found"},
+                status_code=404,
+                headers=_SECURITY_HEADERS,
+            )
+        return JSONResponse(result, headers=_SECURITY_HEADERS)
+
+    @mcp.custom_route("/api/notes/{note_id}/archive", methods=["POST"])
+    async def api_note_archive(request: Request) -> JSONResponse:
+        """Archive a note as superseded."""
+        auth_error = _check_request_auth(request, settings)
+        if auth_error is not None:
+            return auth_error
+        note_id = request.path_params["note_id"]
+        reason = "archived-via-console"
+        with contextlib.suppress(Exception):
+            body = await request.json()
+            if isinstance(body, dict) and isinstance(body.get("reason"), str):
+                reason = body["reason"]
+        result = await asyncio.to_thread(archive_note, service, note_id, reason)
+        if result is None:
+            return JSONResponse(
+                {"error": "Not found"},
+                status_code=404,
+                headers=_SECURITY_HEADERS,
+            )
+        return JSONResponse(result, headers=_SECURITY_HEADERS)
+
+    @mcp.custom_route("/api/notes/{note_id}", methods=["DELETE"])
+    async def api_note_delete(request: Request) -> JSONResponse:
+        """Delete a note from Vault and Neo4j projection."""
+        auth_error = _check_request_auth(request, settings)
+        if auth_error is not None:
+            return auth_error
+        note_id = request.path_params["note_id"]
+        result = await asyncio.to_thread(delete_note, service, note_id)
+        if result is None:
+            return JSONResponse(
+                {"error": "Not found"},
+                status_code=404,
+                headers=_SECURITY_HEADERS,
+            )
+        return JSONResponse(result, headers=_SECURITY_HEADERS)
+
+    @mcp.custom_route("/api/notes/{note_id}/tags", methods=["PATCH"])
+    async def api_note_tags(request: Request) -> JSONResponse:
+        """Update canonical tags on a note."""
+        auth_error = _check_request_auth(request, settings)
+        if auth_error is not None:
+            return auth_error
+        note_id = request.path_params["note_id"]
+        try:
+            body = await request.json()
+            tags = body.get("tags") if isinstance(body, dict) else None
+        except Exception:
+            tags = None
+        if not isinstance(tags, list):
+            return JSONResponse(
+                {"error": "tags must be a list of strings"},
+                status_code=400,
+                headers=_SECURITY_HEADERS,
+            )
+        result = await asyncio.to_thread(edit_note_tags, service, note_id, tags)
+        if result is None:
+            return JSONResponse(
+                {"error": "Not found"},
+                status_code=404,
+                headers=_SECURITY_HEADERS,
+            )
+        return JSONResponse(result, headers=_SECURITY_HEADERS)
+
+    @mcp.custom_route("/api/debug/search", methods=["POST"])
+    async def api_debug_search(request: Request) -> JSONResponse:
+        """Run hybrid search debugger with inclusion/exclusion explanations."""
+        auth_error = _check_request_auth(request, settings)
+        if auth_error is not None:
+            return auth_error
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse(
+                {"error": "Invalid JSON body"},
+                status_code=400,
+                headers=_SECURITY_HEADERS,
+            )
+        query = body.get("query", "") if isinstance(body, dict) else ""
+        if not isinstance(query, str) or not query.strip():
+            return JSONResponse(
+                {"error": "query is required"},
+                status_code=400,
+                headers=_SECURITY_HEADERS,
+            )
+        raw_mode = body.get("answer_mode", "conservative")
+        mode: AnswerMode = (
+            "exploration" if raw_mode == "exploration" else "conservative"
+        )
+        space_id = body.get("space_id") or None
+        user_id = body.get("user_id") or None
+        allowed = resolve_allowed_spaces(
+            user_id,
+            space_id=space_id,
+            data_dir=settings.data_dir,
+        )
+        data = await asyncio.to_thread(
+            debug_hybrid_search,
+            service,
+            query,
+            space_id=space_id,
+            allowed_spaces=allowed,
+            answer_mode=mode,
+        )
+        return JSONResponse(data, headers=_SECURITY_HEADERS)
+
+    @mcp.custom_route("/api/graph", methods=["GET"])
+    async def api_graph(request: Request) -> JSONResponse:
+        """Return real project/repository graph data."""
+        auth_error = _check_request_auth(request, settings)
+        if auth_error is not None:
+            return auth_error
+        focus_id = request.query_params.get("focus_id") or None
+        space_id = request.query_params.get("space_id") or None
+        try:
+            limit = int(request.query_params.get("limit", "120"))
+        except ValueError:
+            limit = 120
+        data = await asyncio.to_thread(
+            get_knowledge_graph,
+            service,
+            focus_id=focus_id,
+            space_id=space_id,
+            limit=limit,
+        )
         return JSONResponse(data, headers=_SECURITY_HEADERS)
 
     @mcp.tool(
@@ -219,7 +557,13 @@ def create_server(settings: Settings | None = None) -> FastMCP:
         user_id: str | None = None,
     ) -> dict[str, Any]:
         """Search prior knowledge and return source-grounded results."""
-        allowed_spaces = resolve_allowed_spaces(user_id, space_id=space_id)
+        if limit < 1 or limit > 50:
+            raise ValueError("limit must be between 1 and 50.")
+        allowed_spaces = resolve_allowed_spaces(
+            user_id,
+            space_id=space_id,
+            data_dir=settings.data_dir,
+        )
         response = await asyncio.to_thread(
             service.search_response,
             query,
@@ -231,7 +575,7 @@ def create_server(settings: Settings | None = None) -> FastMCP:
             include_candidates=include_candidates,
             allowed_spaces=allowed_spaces,
         )
-        return response.model_dump(mode="json")
+        return _with_request_id(response)
 
     @mcp.tool(
         annotations=ToolAnnotations(
@@ -248,8 +592,8 @@ def create_server(settings: Settings | None = None) -> FastMCP:
 
         def _get() -> dict[str, Any]:
             note = service.get_note(note_id)
-            if note and user_id is not None:
-                allowed = resolve_allowed_spaces(user_id)
+            if note is not None:
+                allowed = resolve_allowed_spaces(user_id, data_dir=settings.data_dir)
                 if note.metadata.space_id not in allowed:
                     note = None
             display_note, claim_status = (
@@ -309,12 +653,16 @@ def create_server(settings: Settings | None = None) -> FastMCP:
             end_date = date.fromisoformat(end_on)
         except ValueError as error:
             raise ValueError("Dates must use YYYY-MM-DD.") from error
-        if limit < 1:
-            raise ValueError("limit must be at least 1.")
+        if limit < 1 or limit > 250:
+            raise ValueError("limit must be between 1 and 250.")
         if offset < 0:
             raise ValueError("offset must be non-negative.")
 
-        allowed_spaces = resolve_allowed_spaces(user_id, space_id=space_id)
+        allowed_spaces = resolve_allowed_spaces(
+            user_id,
+            space_id=space_id,
+            data_dir=settings.data_dir,
+        )
 
         def _list_by_date() -> dict[str, Any]:
             coverage = service.date_coverage(
@@ -382,35 +730,53 @@ def create_server(settings: Settings | None = None) -> FastMCP:
         space_id: str | None = None,
         match_all: bool = False,
         limit: int = 25,
+        offset: int = 0,
         user_id: str | None = None,
     ) -> dict[str, Any]:
         """List notes connected to one or more canonical labels."""
-        allowed_spaces = resolve_allowed_spaces(user_id, space_id=space_id)
+        if limit < 1 or limit > 100:
+            raise ValueError("limit must be between 1 and 100.")
+        if offset < 0:
+            raise ValueError("offset must be non-negative.")
+        allowed_spaces = resolve_allowed_spaces(
+            user_id,
+            space_id=space_id,
+            data_dir=settings.data_dir,
+        )
 
         def _list_by_label() -> dict[str, Any]:
-            data = [
-                result.model_dump(mode="json")
-                for result in service.list_by_label(
-                    labels,
-                    space_id=None,
-                    match_all=match_all,
-                    limit=limit,
-                    allowed_spaces=allowed_spaces,
+            all_results = service.list_by_label(
+                labels,
+                space_id=None,
+                match_all=match_all,
+                limit=max(limit + offset, 500),
+                allowed_spaces=allowed_spaces,
+            )
+            total_count = len(all_results)
+            page = all_results[offset : offset + limit]
+            has_more = offset + len(page) < total_count
+            return _with_request_id(
+                ResponseEnvelope(
+                    status="ok" if page else "not_found",
+                    method="labels",
+                    data=[result.model_dump(mode="json") for result in page],
+                    meta={
+                        "limit": limit,
+                        "offset": offset,
+                        "total_count": total_count,
+                        "has_more": has_more,
+                        "next_offset": offset + len(page) if has_more else None,
+                    },
                 )
-            ]
-            return ResponseEnvelope(
-                status="ok" if data else "not_found",
-                method="labels",
-                data=data,
-                meta={"limit": limit},
-            ).model_dump(mode="json")
+            )
 
         return await asyncio.to_thread(_list_by_label)
 
     @mcp.tool(
         annotations=ToolAnnotations(
-            readOnlyHint=True,
-            idempotentHint=True,
+            readOnlyHint=False,
+            destructiveHint=False,
+            idempotentHint=False,
             openWorldHint=False,
         )
     )
@@ -421,7 +787,13 @@ def create_server(settings: Settings | None = None) -> FastMCP:
         user_id: str | None = None,
     ) -> dict[str, Any]:
         """Recommend active workflows relevant to a task or problem."""
-        allowed_spaces = resolve_allowed_spaces(user_id, space_id=space_id)
+        if limit < 1 or limit > 25:
+            raise ValueError("limit must be between 1 and 25.")
+        allowed_spaces = resolve_allowed_spaces(
+            user_id,
+            space_id=space_id,
+            data_dir=settings.data_dir,
+        )
         response = await asyncio.to_thread(
             service.recommend_workflow_response,
             task,
@@ -429,7 +801,7 @@ def create_server(settings: Settings | None = None) -> FastMCP:
             limit=limit,
             allowed_spaces=allowed_spaces,
         )
-        return response.model_dump(mode="json")
+        return _with_request_id(response)
 
     @mcp.tool(
         annotations=ToolAnnotations(
@@ -438,11 +810,18 @@ def create_server(settings: Settings | None = None) -> FastMCP:
             openWorldHint=False,
         )
     )
-    async def brain_get_workflow(workflow_id: str) -> dict[str, Any]:
+    async def brain_get_workflow(
+        workflow_id: str,
+        user_id: str | None = None,
+    ) -> dict[str, Any]:
         """Return one active workflow with its evidence references."""
 
         def _get_workflow() -> dict[str, Any]:
             note = service.get_workflow(workflow_id)
+            if note is not None:
+                allowed = resolve_allowed_spaces(user_id, data_dir=settings.data_dir)
+                if note.metadata.space_id not in allowed:
+                    note = None
             return ResponseEnvelope(
                 status="ok" if note else "not_found",
                 method="workflow-get",
@@ -513,22 +892,26 @@ def create_server(settings: Settings | None = None) -> FastMCP:
 
         def _health() -> dict[str, Any]:
             report = service.doctor()
-            return ResponseEnvelope(
-                status=(
-                    "ok"
-                    if report.vault == "ok"
-                    and report.gateway == "ok"
-                    and report.neo4j == "ok"
-                    else "degraded"
-                ),
-                method="health",
-                data={
-                    "vault": report.vault,
-                    "gateway": report.gateway,
-                    "neo4j": report.neo4j,
-                    "detail": report.detail,
-                },
-            ).model_dump(mode="json")
+            emb_status = getattr(report, "embedding_gateway", report.gateway)
+            all_ok = (
+                report.vault == "ok"
+                and report.gateway == "ok"
+                and emb_status == "ok"
+                and report.neo4j == "ok"
+            )
+            return _with_request_id(
+                ResponseEnvelope(
+                    status="ok" if all_ok else "degraded",
+                    method="health",
+                    data={
+                        "vault": report.vault,
+                        "gateway": report.gateway,
+                        "embedding_gateway": emb_status,
+                        "neo4j": report.neo4j,
+                        "detail": report.detail,
+                    },
+                )
+            )
 
         return await asyncio.to_thread(_health)
 
@@ -563,13 +946,25 @@ def create_server(settings: Settings | None = None) -> FastMCP:
         transcript_jsonl: str,
         conversation_id: str,
         space_id: str | None = None,
+        user_id: str | None = None,
     ) -> dict[str, Any]:
         """Ingest transcript JSONL over MCP without filesystem mounts."""
+        if len(transcript_jsonl.encode("utf-8")) > _MAX_TRANSCRIPT_BYTES:
+            raise ValueError(
+                f"transcript_jsonl exceeds {_MAX_TRANSCRIPT_BYTES} bytes limit."
+            )
+        normalized_user = user_id.strip().lower() if user_id else None
+        target_space = resolve_remember_space(
+            user_id=normalized_user,
+            space_id=space_id,
+            default_space=settings.default_space,
+            data_dir=settings.data_dir,
+        )
         response = await asyncio.to_thread(
             service.ingest_antigravity_transcript,
             transcript_jsonl=transcript_jsonl,
             conversation_id=conversation_id,
-            space_id=space_id or settings.default_space,
+            space_id=target_space,
         )
         return response.model_dump(mode="json")
 
@@ -588,11 +983,14 @@ def create_server(settings: Settings | None = None) -> FastMCP:
         user_id: str | None = None,
     ) -> dict[str, Any]:
         """Store a sanitized durable memory in the canonical work Vault."""
+        if len(content) > _MAX_REMEMBER_CHARS:
+            raise ValueError(f"content exceeds {_MAX_REMEMBER_CHARS} characters limit.")
         normalized_user = user_id.strip().lower() if user_id else None
         target_space = resolve_remember_space(
             user_id=normalized_user,
             space_id=space_id,
             default_space=settings.default_space,
+            data_dir=settings.data_dir,
         )
         response = await asyncio.to_thread(
             service.remember_response,

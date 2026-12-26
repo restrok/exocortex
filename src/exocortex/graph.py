@@ -37,25 +37,31 @@ _LABELS = {
 }
 
 _LUCENE_SPECIAL_RE = re.compile(r'([+\-!(){}\[\]^"~*?:\\/]|&&|\|\|)')
+_LUCENE_BOOL_RE = re.compile(r"\b(AND|OR|NOT|TO)\b")
+_MAX_LUCENE_QUERY_CHARS = 1000
 
 
 def _escape_lucene_query(query: str) -> str:
-    """Escape Lucene special syntax characters to prevent ParseException crashes."""
-    escaped = _LUCENE_SPECIAL_RE.sub(r"\\\1", query).strip()
-    return escaped
+    """Escape Lucene special syntax and boolean operators to prevent crashes."""
+    trimmed = query.strip()[:_MAX_LUCENE_QUERY_CHARS]
+    escaped = _LUCENE_SPECIAL_RE.sub(r"\\\1", trimmed)
+    escaped = _LUCENE_BOOL_RE.sub(lambda match: match.group(1).lower(), escaped)
+    return escaped.strip()
 
 
 class Neo4jStore:
     """Project canonical notes into Neo4j and run graph-aware retrieval."""
 
     def __init__(self, settings: Settings) -> None:
-        """Create a Neo4j driver from the configured connection values."""
+        """Create a Neo4j driver with explicit connection timeouts."""
         self._driver = GraphDatabase.driver(
             settings.neo4j_uri,
             auth=(
                 settings.neo4j_username,
                 settings.neo4j_password.get_secret_value(),
             ),
+            connection_timeout=5.0,
+            connection_acquisition_timeout=10.0,
         )
 
     def __enter__(self) -> Neo4jStore:
@@ -98,7 +104,15 @@ class Neo4jStore:
                 "FOR (claim:Claim) REQUIRE claim.id IS UNIQUE"
             ),
         ]
-        if embedding_dimensions:
+        if embedding_dimensions is not None:
+            if (
+                not isinstance(embedding_dimensions, int)
+                or isinstance(embedding_dimensions, bool)
+                or not (0 < embedding_dimensions <= 8192)
+            ):
+                raise ValueError(
+                    f"Invalid embedding_dimensions: {embedding_dimensions}"
+                )
             statements.append(
                 "CREATE VECTOR INDEX note_embedding IF NOT EXISTS "
                 "FOR (note:Note) ON (note.embedding) OPTIONS {indexConfig: {"
@@ -127,25 +141,33 @@ class Neo4jStore:
         self,
         notes: list[tuple[VaultNote, list[float] | None]],
     ) -> None:
-        """Upsert notes and relationships using bounded UNWIND operations."""
+        """Upsert notes and relationships atomically using UNWIND operations."""
         if not notes:
             return
         rows = [_note_row(note, embedding) for note, embedding in notes]
-        with self._driver.session() as session:
+        claim_keys = sorted(
+            {
+                claim_data["properties"]["claim_key"]
+                for row in rows
+                for claim_data in row["claims"]
+            }
+        )
+
+        def _work(tx: Any) -> None:
             for note_type, label in _LABELS.items():
                 typed_rows = [row for row in rows if row["note_type"] == note_type]
                 if not typed_rows:
                     continue
-                session.run(
+                tx.run(
                     "UNWIND $notes AS row "
                     "MERGE (note:Note {id: row.id}) "
                     "REMOVE note:Project:Task:Decision:Pattern:Incident:Command:"
-                    "Repository:System:Workflow "
+                    "Repository:System:Workflow:ProactiveIntent "
                     f"SET note:{label} "
                     "SET note += row.properties",
                     notes=typed_rows,
                 ).consume()
-            session.run(
+            tx.run(
                 "UNWIND $notes AS row "
                 "MATCH (note:Note {id: row.id}) "
                 "OPTIONAL MATCH (note)-[relationship]->() "
@@ -160,7 +182,7 @@ class Neo4jStore:
                     "TAGGED_WITH",
                 ],
             ).consume()
-            session.run(
+            tx.run(
                 "UNWIND $notes AS row "
                 "MATCH (note:Note {id: row.id}) "
                 "UNWIND row.labels AS label_id "
@@ -168,7 +190,7 @@ class Neo4jStore:
                 "MERGE (note)-[:TAGGED_WITH]->(label)",
                 notes=rows,
             ).consume()
-            session.run(
+            tx.run(
                 "UNWIND $notes AS row "
                 "MATCH (note:Note {id: row.id}) "
                 "UNWIND row.sources AS source "
@@ -183,7 +205,7 @@ class Neo4jStore:
                 "MERGE (note)-[:DERIVED_FROM]->(source_node)",
                 notes=rows,
             ).consume()
-            session.run(
+            tx.run(
                 "UNWIND $notes AS row "
                 "MATCH (note:Note {id: row.id}) "
                 "UNWIND row.links AS link_reference "
@@ -200,7 +222,7 @@ class Neo4jStore:
                 "MERGE (note)-[:LINKS_TO]->(linked)",
                 notes=rows,
             ).consume()
-            session.run(
+            tx.run(
                 "UNWIND $notes AS row "
                 "MATCH (note:Note {id: row.id}) "
                 "UNWIND row.claims AS claim_data "
@@ -209,7 +231,7 @@ class Neo4jStore:
                 "MERGE (note)-[:ASSERTS]->(claim)",
                 notes=rows,
             ).consume()
-            session.run(
+            tx.run(
                 "UNWIND $notes AS row "
                 "UNWIND row.claims AS claim_data "
                 "MATCH (claim:Claim {id: claim_data.id}) "
@@ -224,14 +246,7 @@ class Neo4jStore:
                 "MERGE (claim)-[:SUPPORTED_BY]->(source)",
                 notes=rows,
             ).consume()
-            claim_keys = sorted(
-                {
-                    claim_data["properties"]["claim_key"]
-                    for row in rows
-                    for claim_data in row["claims"]
-                }
-            )
-            session.run(
+            tx.run(
                 "MATCH (claim:Claim)-[relationship]-() "
                 "WHERE claim.claim_key IN $claim_keys "
                 "AND type(relationship) = 'CONTRADICTS' "
@@ -239,7 +254,7 @@ class Neo4jStore:
                 "DELETE relationship",
                 claim_keys=claim_keys,
             ).consume()
-            session.run(
+            tx.run(
                 "MATCH (claim:Claim) "
                 "WHERE claim.claim_key IN $claim_keys "
                 "WITH claim.claim_key AS claim_key, collect(claim) AS claims "
@@ -250,7 +265,7 @@ class Neo4jStore:
                 "MERGE (claim)-[:CONTRADICTS]->(other)",
                 claim_keys=claim_keys,
             ).consume()
-            session.run(
+            tx.run(
                 "UNWIND $notes AS row "
                 "MATCH (workflow:Note {id: row.id}) "
                 "UNWIND row.workflow_step_claim_ids AS claim_id "
@@ -258,6 +273,27 @@ class Neo4jStore:
                 "MERGE (claim)-[:JUSTIFIES_STEP]->(workflow)",
                 notes=rows,
             ).consume()
+
+        with self._driver.session() as session:
+            if hasattr(session, "execute_write"):
+                session.execute_write(_work)
+            else:
+                _work(session)
+
+    def delete_note(self, note_id: str) -> None:
+        """Delete one projected note and its incident relationships."""
+
+        def _work(tx: Any) -> None:
+            tx.run(
+                "MATCH (note:Note {id: $note_id}) DETACH DELETE note",
+                note_id=note_id,
+            ).consume()
+
+        with self._driver.session() as session:
+            if hasattr(session, "execute_write"):
+                session.execute_write(_work)
+            else:
+                _work(session)
 
     def rebuild(self, notes: Iterable[VaultNote]) -> None:
         """Replace the graph projection from canonical notes."""
@@ -287,8 +323,9 @@ class Neo4jStore:
             (
                 "CALL db.index.fulltext.queryNodes('note_search_v2', $search_query) "
                 "YIELD node, score "
-                "WHERE node.superseded_by IS NULL AND "
-                "($allowed_spaces IS NULL OR node.space_id IN $allowed_spaces) "
+                "WHERE node.superseded_by IS NULL "
+                "AND coalesce(node.recommendation_state, 'active') <> 'quarantined' "
+                "AND ($allowed_spaces IS NULL OR node.space_id IN $allowed_spaces) "
                 "OPTIONAL MATCH (node)-[:DERIVED_FROM]->(source:Source) "
                 "OPTIONAL MATCH (node)-[:LINKS_TO|TAGGED_WITH]->(related) "
                 "RETURN node, score, collect(DISTINCT source) AS sources, "
@@ -315,8 +352,9 @@ class Neo4jStore:
             (
                 "CALL db.index.vector.queryNodes('note_embedding', $limit, $embedding) "
                 "YIELD node, score "
-                "WHERE node.superseded_by IS NULL AND "
-                "($allowed_spaces IS NULL OR node.space_id IN $allowed_spaces) "
+                "WHERE node.superseded_by IS NULL "
+                "AND coalesce(node.recommendation_state, 'active') <> 'quarantined' "
+                "AND ($allowed_spaces IS NULL OR node.space_id IN $allowed_spaces) "
                 "OPTIONAL MATCH (node)-[:DERIVED_FROM]->(source:Source) "
                 "OPTIONAL MATCH (node)-[:LINKS_TO|TAGGED_WITH]->(related) "
                 "RETURN node, score, collect(DISTINCT source) AS sources, "
@@ -338,6 +376,85 @@ class Neo4jStore:
             note_id=note_id,
         )
         return _result_from_record(records[0]) if records else None
+
+    def get_project_graph(
+        self,
+        focus_id: str | None = None,
+        allowed_spaces: list[str] | None = None,
+        limit: int = 120,
+    ) -> dict[str, Any]:
+        """Return real project/repository relationships from Neo4j."""
+        bounded_limit = max(1, min(limit, 250))
+        target_types = [
+            "project",
+            "repository",
+            "decision",
+            "incident",
+            "pattern",
+            "workflow",
+        ]
+        statement = (
+            "MATCH (center:Note) "
+            "WHERE center.superseded_by IS NULL "
+            "AND coalesce(center.recommendation_state, 'active') <> 'quarantined' "
+            "AND ($allowed_spaces IS NULL OR center.space_id IN $allowed_spaces) "
+            "AND (($focus_id IS NOT NULL AND center.id = $focus_id) "
+            "OR ($focus_id IS NULL AND center.note_type IN ['project', 'repository'])) "
+            "WITH center LIMIT 25 "
+            "OPTIONAL MATCH (center)-[rel:LINKS_TO]-(neighbor:Note) "
+            "WHERE neighbor.superseded_by IS NULL "
+            "AND coalesce(neighbor.recommendation_state, 'active') <> 'quarantined' "
+            "AND neighbor.note_type IN $target_types "
+            "AND ($allowed_spaces IS NULL OR neighbor.space_id IN $allowed_spaces) "
+            "RETURN center, type(rel) AS rel_type, neighbor "
+            "LIMIT $limit"
+        )
+        rows = self._run_search(
+            statement,
+            focus_id=focus_id,
+            allowed_spaces=allowed_spaces,
+            target_types=target_types,
+            limit=bounded_limit,
+        )
+        nodes: dict[str, dict[str, Any]] = {}
+        edges: dict[tuple[str, str, str], dict[str, Any]] = {}
+        for row in rows:
+            center = dict(row["center"]) if row.get("center") else None
+            if center is not None:
+                cid = str(center["id"])
+                nodes.setdefault(
+                    cid,
+                    {
+                        "id": cid,
+                        "title": str(center.get("title", cid)),
+                        "type": str(center.get("note_type", "project")),
+                        "space_id": str(center.get("space_id", "")),
+                        "state": str(center.get("recommendation_state", "active")),
+                        "confidence": float(center.get("confidence", 0.0)),
+                    },
+                )
+            neighbor = dict(row["neighbor"]) if row.get("neighbor") else None
+            rel_type = str(row.get("rel_type") or "LINKS_TO")
+            if center is not None and neighbor is not None:
+                nid = str(neighbor["id"])
+                nodes.setdefault(
+                    nid,
+                    {
+                        "id": nid,
+                        "title": str(neighbor.get("title", nid)),
+                        "type": str(neighbor.get("note_type", "task")),
+                        "space_id": str(neighbor.get("space_id", "")),
+                        "state": str(neighbor.get("recommendation_state", "active")),
+                        "confidence": float(neighbor.get("confidence", 0.0)),
+                    },
+                )
+                edge_key = (str(center["id"]), nid, rel_type)
+                edges[edge_key] = {
+                    "source": str(center["id"]),
+                    "target": nid,
+                    "relation": rel_type,
+                }
+        return {"nodes": list(nodes.values()), "edges": list(edges.values())}
 
     def _run_search(self, statement: str, **parameters: Any) -> list[dict[str, Any]]:
         """Run a read transaction and return serializable record dictionaries."""

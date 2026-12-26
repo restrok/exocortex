@@ -250,6 +250,10 @@ class Settings(BaseSettings):
         validation_alias="BRAIN_OTEL_SPAN_EXPORT_DELAY_MS",
         ge=1000,
     )
+    log_format: str = Field(
+        default="text",
+        validation_alias="BRAIN_LOG_FORMAT",
+    )
 
     @property
     def vault_dir(self) -> Path:

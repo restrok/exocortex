@@ -40,6 +40,18 @@ class _FakeService:
             detail={},
         )
 
+    def ingest_file(
+        self,
+        source: Path,
+        space_id: str | None = None,
+        extract: bool = True,
+    ) -> list[SimpleNamespace]:
+        return self._ingestor().ingest_file(
+            source,
+            space_id or self.settings.default_space,
+            extract,
+        )
+
     def _ingestor(self) -> SimpleNamespace:
         return SimpleNamespace(
             ingest_file=lambda source, space, extract: [
@@ -116,7 +128,7 @@ class _FakeService:
         return []
 
     def export(self, output_dir: Path | None = None) -> Path:
-        result = (output_dir or Path(".")) / "export.tar.gz"
+        result = (output_dir or Path()) / "export.tar.gz"
         result.parent.mkdir(parents=True, exist_ok=True)
         result.touch()
         return result

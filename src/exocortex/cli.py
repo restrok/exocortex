@@ -69,17 +69,24 @@ def init() -> None:
 def doctor() -> None:
     """Report health of Vault, gateway, and Neo4j without leaking secrets."""
     report = _service().doctor()
+    emb_status = getattr(report, "embedding_gateway", "ok")
+    healthy = report.vault == "ok" and "unavailable" not in (
+        report.gateway,
+        report.neo4j,
+        emb_status,
+    )
     _emit_response(
-        "ok" if "unavailable" not in (report.gateway, report.neo4j) else "degraded",
+        "ok" if healthy else "degraded",
         "health",
         {
             "vault": report.vault,
             "gateway": report.gateway,
+            "embedding_gateway": emb_status,
             "neo4j": report.neo4j,
             "detail": report.detail,
         },
     )
-    if "unavailable" in (report.gateway, report.neo4j):
+    if not healthy:
         raise typer.Exit(code=1)
 
 
@@ -91,9 +98,9 @@ def ingest(
 ) -> None:
     """Ingest a source file using the portable text, JSON, or JSONL contract."""
     service = _service()
-    results = service._ingestor().ingest_file(  # pylint: disable=protected-access
+    results = service.ingest_file(
         source,
-        space or service.settings.default_space,
+        space_id=space or service.settings.default_space,
         extract=extract,
     )
     _emit_response("ok", "ingest", [result.__dict__ for result in results])
@@ -533,6 +540,10 @@ def config_init(
         "\n".join(f"{key}={value}" for key, value in values.items()) + "\n",
         encoding="utf-8",
     )
+    try:
+        output.chmod(0o600)
+    except OSError:
+        pass
     typer.echo(f"Wrote configuration to {output}.")
 
 
@@ -544,6 +555,7 @@ def config_install_codex(
     ),
 ) -> None:
     """Install the local work skill and MCP registration for the current user."""
+    mcp_url = _validate_mcp_url(mcp_url)
     if not skill_source.exists():
         raise typer.BadParameter(f"Skill source does not exist: {skill_source}")
 
@@ -602,8 +614,17 @@ def config_install_claude(
     )
 
 
+def _validate_mcp_url(mcp_url: str) -> str:
+    """Ensure registered MCP URLs use http or https with a non-empty host."""
+    parsed = urlsplit(mcp_url.strip())
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise typer.BadParameter(f"Invalid MCP URL: {mcp_url}")
+    return mcp_url.strip()
+
+
 def _register_claude_mcp(mcp_url: str) -> None:
     """Register the local Brain MCP server in Claude Code when needed."""
+    mcp_url = _validate_mcp_url(mcp_url)
     try:
         existing = subprocess.run(  # nosec B603 B607
             ["claude", "mcp", "get", _CLAUDE_MCP_NAME],
@@ -635,6 +656,7 @@ def _register_claude_mcp(mcp_url: str) -> None:
                 "http",
                 "--scope",
                 "user",
+                "--",
                 _CLAUDE_MCP_NAME,
                 mcp_url,
             ],
@@ -820,10 +842,6 @@ def main() -> None:
         flush_telemetry()
 
 
-if __name__ == "__main__":
-    main()
-
-
 @config_app.command("install-antigravity")
 def config_install_antigravity(
     mcp_url: Annotated[str, typer.Option()] = "http://127.0.0.1:8765/mcp",
@@ -937,7 +955,11 @@ def assets_get(
     store = AssetStore(root)
     asset = store.get_asset(asset_id)
     if not asset:
-        _emit_response("error", "assets-get", {"error": f"Asset {asset_id} not found"})
+        _emit_response(
+            "not_found",
+            "assets-get",
+            {"error": f"Asset {asset_id} not found"},
+        )
         raise typer.Exit(1)
     _emit_response("ok", "assets-get", asset.model_dump())
 
@@ -994,3 +1016,7 @@ def assets_purge(
             "dry_run": dry_run,
         },
     )
+
+
+if __name__ == "__main__":
+    main()
