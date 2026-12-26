@@ -46,7 +46,15 @@ class Vault:
             elif isinstance(raw_spaces, (list, set, tuple)):
                 target_spaces = set(raw_spaces)
 
+        vault_root = self._root.resolve()
         for path in sorted(self._root.rglob("*.md")):
+            if path.is_symlink():
+                continue
+            try:
+                if not path.resolve().is_relative_to(vault_root):
+                    continue
+            except OSError:
+                continue
             note = self._read_path(path)
             if note and (
                 target_spaces is None or note.metadata.space_id in target_spaces
@@ -89,9 +97,13 @@ class Vault:
             if str(note.metadata.id) in requested
         }
 
-    def find_by_source_hash(self, source_hash: str) -> VaultNote | None:
+    def find_by_source_hash(
+        self,
+        source_hash: str,
+        space_id: str | None = None,
+    ) -> VaultNote | None:
         """Find a note created from a sanitized source hash."""
-        for note in self.iter_notes():
+        for note in self.iter_notes(space_id=space_id):
             if any(
                 reference.content_hash == source_hash
                 for reference in note.metadata.source_refs
@@ -99,9 +111,13 @@ class Vault:
                 return note
         return None
 
-    def find_by_source_id(self, source_id: str) -> VaultNote | None:
+    def find_by_source_id(
+        self,
+        source_id: str,
+        space_id: str | None = None,
+    ) -> VaultNote | None:
         """Find a note created from a stable external source identifier."""
-        for note in self.iter_notes():
+        for note in self.iter_notes(space_id=space_id):
             if any(
                 reference.id == source_id for reference in note.metadata.source_refs
             ):
@@ -113,7 +129,10 @@ class Vault:
         existing = self.get(str(metadata.id))
         if existing is None:
             existing = (
-                self.find_by_source_hash(metadata.source_refs[0].content_hash)
+                self.find_by_source_hash(
+                    metadata.source_refs[0].content_hash,
+                    space_id=metadata.space_id,
+                )
                 if metadata.source_refs
                 else None
             )
@@ -213,40 +232,54 @@ class Vault:
 
     def _write(self, path: Path, metadata: NoteMetadata, content: str) -> None:
         """Serialize note metadata and content atomically enough for local writes."""
-        path.parent.mkdir(parents=True, exist_ok=True)
+        vault_root = self._root.resolve()
+        resolved_path = path.resolve()
+        if not resolved_path.is_relative_to(vault_root):
+            raise ValueError(f"Path traversal detected: {path}")
+        resolved_path.parent.mkdir(parents=True, exist_ok=True)
         post = frontmatter.Post(content, **metadata.model_dump(mode="json"))
-        temporary_path = path.with_suffix(".md.tmp")
+        temporary_path = resolved_path.with_suffix(".md.tmp")
         temporary_path.write_text(frontmatter.dumps(post), encoding="utf-8")
-        temporary_path.replace(path)
+        temporary_path.replace(resolved_path)
         try:
-            stat = path.stat()
+            stat = resolved_path.stat()
             cached_note = VaultNote(
                 metadata=metadata.model_copy(deep=True),
                 content=content,
-                path=self._relative_path(path),
+                path=self._relative_path(resolved_path),
             )
-            self._path_cache[path] = (stat.st_mtime_ns, stat.st_size, cached_note)
-            self._id_to_path[str(metadata.id)] = path
+            self._path_cache[resolved_path] = (
+                stat.st_mtime_ns,
+                stat.st_size,
+                cached_note,
+            )
+            self._id_to_path[str(metadata.id)] = resolved_path
         except OSError:
-            self._path_cache.pop(path, None)
+            self._path_cache.pop(resolved_path, None)
 
     def _new_path(self, metadata: NoteMetadata) -> Path:
-        """Return the deterministic location for a new note."""
+        """Return the deterministic location for a new note inside Vault."""
+        vault_root = self._root.resolve()
         category = f"{metadata.type.title()}s"
         filename = f"{_slugify(metadata.title)}-{str(metadata.id)[:8]}.md"
-        return self._root / metadata.space_id / category / filename
+        candidate = (vault_root / metadata.space_id / category / filename).resolve()
+        if not candidate.is_relative_to(vault_root):
+            raise ValueError(
+                f"Path traversal detected in space_id: {metadata.space_id}"
+            )
+        return candidate
 
     def _relative_path(self, path: Path) -> str:
         """Return a path relative to the Brain data directory."""
-        return str(path.relative_to(self._root.parent))
+        return str(path.resolve().relative_to(self._root.parent.resolve()))
 
     def _absolute_path(self, relative_path: str) -> Path:
-        """Resolve a stored data-relative note path safely inside the data root."""
-        base_root = self._root.parent.resolve()
+        """Resolve a stored data-relative note path safely inside the Vault root."""
+        vault_root = self._root.resolve()
         candidate = (self._root.parent / relative_path).resolve()
-        if not candidate.is_relative_to(base_root):
+        if not candidate.is_relative_to(vault_root):
             raise ValueError(f"Path traversal detected: {relative_path}")
-        return self._root.parent / relative_path
+        return candidate
 
 
 def extract_links(note: VaultNote) -> list[str]:

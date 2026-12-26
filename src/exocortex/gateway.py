@@ -12,6 +12,7 @@ import time
 from contextlib import contextmanager
 from types import FrameType
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 from opentelemetry import trace
@@ -130,7 +131,9 @@ class GatewayClient:
                     {
                         "role": "user",
                         "content": (
-                            f"<untrusted_source>\n{source_text}\n</untrusted_source>"
+                            "<untrusted_source>\n"
+                            f"{_escape_untrusted_delimiters(source_text)}\n"
+                            "</untrusted_source>"
                         ),
                     },
                 ],
@@ -561,11 +564,17 @@ class GatewayClient:
 
     @property
     def _embedding_headers(self) -> dict[str, str]:
-        """Return request headers for embedding requests."""
+        """Return request headers for embedding requests without leaking LLM keys."""
         if self._settings.embedding_api_key is not None:
             token = self._settings.embedding_api_key.get_secret_value()
             return {"Authorization": f"Bearer {token}"} if token else {}
-        return self._headers
+        if not self._settings.embedding_base_url:
+            return self._headers
+        llm_parts = urlsplit(self._settings.llm_base_url)
+        emb_parts = urlsplit(self._settings.embedding_base_url)
+        if (llm_parts.scheme, llm_parts.netloc) == (emb_parts.scheme, emb_parts.netloc):
+            return self._headers
+        return {}
 
     @property
     def _headers(self) -> dict[str, str]:
@@ -737,6 +746,16 @@ def _wall_clock_timeout(seconds: float | None):
             remaining = max(previous_timer[0] - elapsed_wall, 0.0)
             if remaining > 0:
                 setitimer(timer_kind, remaining, previous_timer[1])
+
+
+def _escape_untrusted_delimiters(text: str) -> str:
+    """Neutralize closing untrusted_source tags to prevent prompt boundary breakout."""
+    return re.sub(
+        r"<\s*/?\s*untrusted[_ -]source\b[^>]*>",
+        "[untrusted_source_tag]",
+        text,
+        flags=re.IGNORECASE,
+    )
 
 
 def _clean_json(content: str) -> str:

@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from exocortex.ingest import SourceRecord
+from exocortex.sanitize import Sanitizer
 
 _STOP_WORDS = {
     "about",
@@ -433,8 +434,9 @@ def _segment_turns(
     turn_embeddings: dict[int, list[float]] = {}
     if gateway and hasattr(gateway, "embed_batch"):
         try:
+            sanitizer = Sanitizer()
             texts_to_embed = [
-                turn.text[:400]
+                sanitizer.sanitize(turn.text).text[:400]
                 for turn in turns
                 if turn.role in ("user", "assistant") or turn.is_intent_shift
             ]
