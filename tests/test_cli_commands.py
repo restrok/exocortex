@@ -40,6 +40,18 @@ class _FakeService:
             detail={},
         )
 
+    def ingest_file(
+        self,
+        source: Path,
+        space_id: str | None = None,
+        extract: bool = True,
+    ) -> list[SimpleNamespace]:
+        return self._ingestor().ingest_file(
+            source,
+            space_id or self.settings.default_space,
+            extract,
+        )
+
     def _ingestor(self) -> SimpleNamespace:
         return SimpleNamespace(
             ingest_file=lambda source, space, extract: [

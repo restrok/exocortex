@@ -64,7 +64,7 @@ from exocortex.models import (
     VaultNote,
     WorkflowProposal,
 )
-from exocortex.resilience import atomic_write_text
+from exocortex.resilience import CircuitBreaker, atomic_write_text
 from exocortex.sanitize import Sanitizer
 from exocortex.telemetry import (
     configure_telemetry,
@@ -117,6 +117,7 @@ class BrainService:
         self.sanitizer = Sanitizer()
         self.gateway = GatewayClient(settings)
         self.labels = LabelRegistry(settings.state_dir / "taxonomy.json")
+        self._neo4j_breaker = CircuitBreaker("neo4j")
         self._last_ingest_summary: dict[str, Any] = {}
 
     def close(self) -> None:
@@ -207,6 +208,19 @@ class BrainService:
     ) -> IngestResult:
         """Ingest one raw source through deterministic sanitization."""
         return self._ingestor().ingest(record, extract=extract)
+
+    def ingest_file(
+        self,
+        source: Path,
+        space_id: str | None = None,
+        extract: bool = True,
+    ) -> list[IngestResult]:
+        """Ingest a text, JSON, or JSONL source file through the ingestor."""
+        return self._ingestor().ingest_file(
+            source,
+            space_id or self.settings.default_space,
+            extract=extract,
+        )
 
     @traced("exocortex.ingest_codex")
     def ingest_codex(
@@ -1442,32 +1456,44 @@ class BrainService:
             effective_allowed_spaces = [space_id]
 
         store: Neo4jStore | None = None
+        neo4j_allowed = self._neo4j_breaker.allow_request()
         try:
-            try:
-                with operation_span(
-                    "exocortex.search.lexical",
-                    {"brain.search.limit": 50},
-                ) as span:
-                    store = self._graph_store()
-                    try:
-                        graph_results = store.search_fulltext(
-                            sanitized_query,
-                            space_id=space_id,
-                            limit=50,
-                            allowed_spaces=effective_allowed_spaces,
+            if neo4j_allowed:
+                try:
+                    with operation_span(
+                        "exocortex.search.lexical",
+                        {"brain.search.limit": 50},
+                    ) as span:
+                        store = self._graph_store()
+                        try:
+                            graph_results = store.search_fulltext(
+                                sanitized_query,
+                                space_id=space_id,
+                                limit=50,
+                                allowed_spaces=effective_allowed_spaces,
+                            )
+                        except TypeError:
+                            graph_results = store.search_fulltext(
+                                sanitized_query,
+                                space_id,
+                                50,
+                            )
+                        lexical_results = graph_results
+                        self._neo4j_breaker.record_success()
+                        span.set_attribute(
+                            "brain.search.result_count",
+                            len(lexical_results),
                         )
-                    except TypeError:
-                        graph_results = store.search_fulltext(
-                            sanitized_query,
-                            space_id,
-                            50,
-                        )
-                    lexical_results = graph_results
-                    span.set_attribute(
-                        "brain.search.result_count",
-                        len(lexical_results),
+                except Exception:  # pylint: disable=broad-except
+                    self._neo4j_breaker.record_failure()
+                    lexical_results = self._lexical_search(
+                        sanitized_query,
+                        space_id=space_id,
+                        limit=50,
+                        allowed_spaces=effective_allowed_spaces,
                     )
-            except Exception:  # pylint: disable=broad-except
+                    degraded = True
+            else:
                 lexical_results = self._lexical_search(
                     sanitized_query,
                     space_id=space_id,
@@ -1505,40 +1531,46 @@ class BrainService:
                     if result.note_id not in known_ids
                 )
 
-            try:
-                with operation_span(
-                    "exocortex.search.semantic",
-                    {
-                        "brain.search.limit": 50,
-                        "brain.search.embedding_timeout_seconds": (
-                            self.settings.search_embedding_timeout_seconds
-                        ),
-                    },
-                ) as span:
-                    query_embedding = self.gateway.embed(
-                        sanitized_query,
-                        timeout_seconds=self.settings.search_embedding_timeout_seconds,
-                    )
-                    if store is None:
-                        store = self._graph_store()
-                    try:
-                        semantic_results = store.search_vector(
-                            query_embedding,
-                            space_id=space_id,
-                            limit=50,
-                            allowed_spaces=effective_allowed_spaces,
+            if neo4j_allowed and self._neo4j_breaker.allow_request():
+                try:
+                    with operation_span(
+                        "exocortex.search.semantic",
+                        {
+                            "brain.search.limit": 50,
+                            "brain.search.embedding_timeout_seconds": (
+                                self.settings.search_embedding_timeout_seconds
+                            ),
+                        },
+                    ) as span:
+                        query_embedding = self.gateway.embed(
+                            sanitized_query,
+                            timeout_seconds=(
+                                self.settings.search_embedding_timeout_seconds
+                            ),
                         )
-                    except TypeError:
-                        semantic_results = store.search_vector(
-                            query_embedding,
-                            space_id,
-                            50,
+                        if store is None:
+                            store = self._graph_store()
+                        try:
+                            semantic_results = store.search_vector(
+                                query_embedding,
+                                space_id=space_id,
+                                limit=50,
+                                allowed_spaces=effective_allowed_spaces,
+                            )
+                        except TypeError:
+                            semantic_results = store.search_vector(
+                                query_embedding,
+                                space_id,
+                                50,
+                            )
+                        self._neo4j_breaker.record_success()
+                        span.set_attribute(
+                            "brain.search.result_count",
+                            len(semantic_results),
                         )
-                    span.set_attribute(
-                        "brain.search.result_count",
-                        len(semantic_results),
-                    )
-            except Exception:  # pylint: disable=broad-except
+                except Exception:  # pylint: disable=broad-except
+                    degraded = True
+            else:
                 degraded = True
         finally:
             if store is not None and hasattr(store, "close"):

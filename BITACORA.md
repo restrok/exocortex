@@ -29,7 +29,7 @@ Registro incremental de checkpoints, resultados de verificación y bloqueos exte
 - [x] **Loop 1** — Guardrails & Schema Lock (`186 passed in 3.04s`, 0 lint/mypy/bandit issues)
 - [x] **Loop 2** — Hardening & Security (`197 passed in 3.39s`, 0 lint/mypy/bandit issues; removed PII migration script, pure ASGI `/mcp` auth/CSP/CSRF/request_id, `space_id` traversal lock, ACL enforcement, pre-sanitization, expanded sanitizer, asset store containment)
 - [x] **Loop 3** — Memory Engine & Resilience (`204 passed in 3.51s`, 0 lint/mypy/bandit issues; `CircuitBreaker` + `atomic_write_text`, `embed_batch` retries + 6k cap + bisection, `embedding_health()` in `doctor()`, `execute_write` Neo4j upsert + `delete_note`, `Vault.delete`, `_fuse_results` split loops, `refreshed` re-sort, `quarantined` exclusion)
-- [ ] **Loop 4** — MCP & CLI Professionalism
+- [x] **Loop 4** — MCP & CLI Professionalism (`211 passed in 4.83s`, 0 lint/mypy/bandit issues; Neo4j breaker fast-fail, strict MCP bounds & `brain_list_by_label` pagination, truthful annotations, lifespan cleanup, `request_id` propagation, CLI `assets get`/`__main__`/`doctor`/`ingest_file`/`.env` 0600, `SKILL.md` synced)
 - [ ] **Loop 5** — Quality Gates & Observability
 - [ ] **Loop 6** — Dashboard Operational Console
 - [ ] **Final** — ADRs, full verification & sign-off

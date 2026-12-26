@@ -8,6 +8,7 @@ import hashlib
 import hmac
 import re
 import uuid
+from collections.abc import AsyncIterator
 from datetime import date
 from pathlib import Path
 from typing import Any, cast
@@ -22,7 +23,11 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from exocortex.config import Settings
 from exocortex.dashboard import get_dashboard_data, render_dashboard_html
-from exocortex.logging_config import reset_request_id, set_request_id
+from exocortex.logging_config import (
+    get_request_id,
+    reset_request_id,
+    set_request_id,
+)
 from exocortex.models import (
     AnswerMode,
     Claim,
@@ -43,6 +48,7 @@ from exocortex.spaces import (
 from exocortex.spaces import (
     resolve_remember_space as _resolve_remember_space,
 )
+from exocortex.telemetry import flush_telemetry
 
 _SECURITY_HEADERS: dict[str, str] = {
     "X-Content-Type-Options": "nosniff",
@@ -56,6 +62,18 @@ _SECURITY_HEADERS: dict[str, str] = {
 }
 _SAFE_REQUEST_ID_RE = re.compile(r"^[a-zA-Z0-9._-]{1,64}$")
 _MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+_MAX_TRANSCRIPT_BYTES = 2_000_000
+_MAX_REMEMBER_CHARS = 200_000
+
+
+def _with_request_id(envelope: ResponseEnvelope) -> dict[str, Any]:
+    """Attach active request_id to ResponseEnvelope metadata when present."""
+    req_id = get_request_id()
+    if req_id:
+        meta = dict(envelope.meta)
+        meta.setdefault("request_id", req_id)
+        envelope = envelope.model_copy(update={"meta": meta})
+    return envelope.model_dump(mode="json")
 
 
 def _configured_auth_token(settings: Settings) -> str:
@@ -256,9 +274,19 @@ def create_server(settings: Settings | None = None) -> FastMCP:
     settings = settings or Settings()
     service = BrainService(settings)
 
+    @contextlib.asynccontextmanager
+    async def _lifespan(_server: FastMCP[Any]) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            if hasattr(service, "close"):
+                service.close()
+            flush_telemetry()
+
     mcp = _ExocortexFastMCP(
         name="Codex Work Brain",
         exocortex_settings=settings,
+        lifespan=_lifespan,
         instructions=(
             "Use brain_recommend_workflow before executing a repeated task, "
             "then use brain_search for historical context. Deprioritized "
@@ -335,6 +363,8 @@ def create_server(settings: Settings | None = None) -> FastMCP:
         user_id: str | None = None,
     ) -> dict[str, Any]:
         """Search prior knowledge and return source-grounded results."""
+        if limit < 1 or limit > 50:
+            raise ValueError("limit must be between 1 and 50.")
         allowed_spaces = resolve_allowed_spaces(
             user_id,
             space_id=space_id,
@@ -351,7 +381,7 @@ def create_server(settings: Settings | None = None) -> FastMCP:
             include_candidates=include_candidates,
             allowed_spaces=allowed_spaces,
         )
-        return response.model_dump(mode="json")
+        return _with_request_id(response)
 
     @mcp.tool(
         annotations=ToolAnnotations(
@@ -429,8 +459,8 @@ def create_server(settings: Settings | None = None) -> FastMCP:
             end_date = date.fromisoformat(end_on)
         except ValueError as error:
             raise ValueError("Dates must use YYYY-MM-DD.") from error
-        if limit < 1:
-            raise ValueError("limit must be at least 1.")
+        if limit < 1 or limit > 250:
+            raise ValueError("limit must be between 1 and 250.")
         if offset < 0:
             raise ValueError("offset must be non-negative.")
 
@@ -506,9 +536,14 @@ def create_server(settings: Settings | None = None) -> FastMCP:
         space_id: str | None = None,
         match_all: bool = False,
         limit: int = 25,
+        offset: int = 0,
         user_id: str | None = None,
     ) -> dict[str, Any]:
         """List notes connected to one or more canonical labels."""
+        if limit < 1 or limit > 100:
+            raise ValueError("limit must be between 1 and 100.")
+        if offset < 0:
+            raise ValueError("offset must be non-negative.")
         allowed_spaces = resolve_allowed_spaces(
             user_id,
             space_id=space_id,
@@ -516,29 +551,38 @@ def create_server(settings: Settings | None = None) -> FastMCP:
         )
 
         def _list_by_label() -> dict[str, Any]:
-            data = [
-                result.model_dump(mode="json")
-                for result in service.list_by_label(
-                    labels,
-                    space_id=None,
-                    match_all=match_all,
-                    limit=limit,
-                    allowed_spaces=allowed_spaces,
+            all_results = service.list_by_label(
+                labels,
+                space_id=None,
+                match_all=match_all,
+                limit=max(limit + offset, 500),
+                allowed_spaces=allowed_spaces,
+            )
+            total_count = len(all_results)
+            page = all_results[offset : offset + limit]
+            has_more = offset + len(page) < total_count
+            return _with_request_id(
+                ResponseEnvelope(
+                    status="ok" if page else "not_found",
+                    method="labels",
+                    data=[result.model_dump(mode="json") for result in page],
+                    meta={
+                        "limit": limit,
+                        "offset": offset,
+                        "total_count": total_count,
+                        "has_more": has_more,
+                        "next_offset": offset + len(page) if has_more else None,
+                    },
                 )
-            ]
-            return ResponseEnvelope(
-                status="ok" if data else "not_found",
-                method="labels",
-                data=data,
-                meta={"limit": limit},
-            ).model_dump(mode="json")
+            )
 
         return await asyncio.to_thread(_list_by_label)
 
     @mcp.tool(
         annotations=ToolAnnotations(
-            readOnlyHint=True,
-            idempotentHint=True,
+            readOnlyHint=False,
+            destructiveHint=False,
+            idempotentHint=False,
             openWorldHint=False,
         )
     )
@@ -549,6 +593,8 @@ def create_server(settings: Settings | None = None) -> FastMCP:
         user_id: str | None = None,
     ) -> dict[str, Any]:
         """Recommend active workflows relevant to a task or problem."""
+        if limit < 1 or limit > 25:
+            raise ValueError("limit must be between 1 and 25.")
         allowed_spaces = resolve_allowed_spaces(
             user_id,
             space_id=space_id,
@@ -561,7 +607,7 @@ def create_server(settings: Settings | None = None) -> FastMCP:
             limit=limit,
             allowed_spaces=allowed_spaces,
         )
-        return response.model_dump(mode="json")
+        return _with_request_id(response)
 
     @mcp.tool(
         annotations=ToolAnnotations(
@@ -652,22 +698,26 @@ def create_server(settings: Settings | None = None) -> FastMCP:
 
         def _health() -> dict[str, Any]:
             report = service.doctor()
-            return ResponseEnvelope(
-                status=(
-                    "ok"
-                    if report.vault == "ok"
-                    and report.gateway == "ok"
-                    and report.neo4j == "ok"
-                    else "degraded"
-                ),
-                method="health",
-                data={
-                    "vault": report.vault,
-                    "gateway": report.gateway,
-                    "neo4j": report.neo4j,
-                    "detail": report.detail,
-                },
-            ).model_dump(mode="json")
+            emb_status = getattr(report, "embedding_gateway", report.gateway)
+            all_ok = (
+                report.vault == "ok"
+                and report.gateway == "ok"
+                and emb_status == "ok"
+                and report.neo4j == "ok"
+            )
+            return _with_request_id(
+                ResponseEnvelope(
+                    status="ok" if all_ok else "degraded",
+                    method="health",
+                    data={
+                        "vault": report.vault,
+                        "gateway": report.gateway,
+                        "embedding_gateway": emb_status,
+                        "neo4j": report.neo4j,
+                        "detail": report.detail,
+                    },
+                )
+            )
 
         return await asyncio.to_thread(_health)
 
@@ -705,6 +755,10 @@ def create_server(settings: Settings | None = None) -> FastMCP:
         user_id: str | None = None,
     ) -> dict[str, Any]:
         """Ingest transcript JSONL over MCP without filesystem mounts."""
+        if len(transcript_jsonl.encode("utf-8")) > _MAX_TRANSCRIPT_BYTES:
+            raise ValueError(
+                f"transcript_jsonl exceeds {_MAX_TRANSCRIPT_BYTES} bytes limit."
+            )
         normalized_user = user_id.strip().lower() if user_id else None
         target_space = resolve_remember_space(
             user_id=normalized_user,
@@ -735,6 +789,8 @@ def create_server(settings: Settings | None = None) -> FastMCP:
         user_id: str | None = None,
     ) -> dict[str, Any]:
         """Store a sanitized durable memory in the canonical work Vault."""
+        if len(content) > _MAX_REMEMBER_CHARS:
+            raise ValueError(f"content exceeds {_MAX_REMEMBER_CHARS} characters limit.")
         normalized_user = user_id.strip().lower() if user_id else None
         target_space = resolve_remember_space(
             user_id=normalized_user,
