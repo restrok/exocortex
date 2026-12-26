@@ -25,6 +25,17 @@ _NOISY_TITLE_PREFIXES = (
     "ok ",
     "dale ",
     "che ",
+    "si, ",
+    "sí, ",
+    "si ",
+    "no, ",
+    "bueno, ",
+    "bueno ",
+    "mira ",
+    "fijate ",
+    "ayudame ",
+    "necesito ",
+    "quiero ",
 )
 _SUMMARY_BOILERPLATE_RE = re.compile(
     r"^(?:the\s+)?(?:assistant\s+(?:reports|executed|assessed|identified|reviewed|"
@@ -38,7 +49,11 @@ _LOW_SIGNAL_CHATTER_RE = re.compile(
     r"user\s+invoked\s+/|"
     r"segment\s+covers\s+continued\s+codebase\s+exploration|"
     r"segment\s+covers\s+reading\s+(?:the\s+)?[a-z0-9_./-]+\.py|"
-    r"pattern\s+of\s+checking\s+background\s+task\s+status"
+    r"pattern\s+of\s+checking\s+background\s+task\s+status|"
+    r"extended\s+polling\s+of\s+background|"
+    r"polling\s+(?:of\s+a\s+)?background\s+(?:sync\s+)?task|"
+    r"repeatedly\s+calls?\s+the\s+manage_task\s+tool|"
+    r"background\s+task\s+polling\s+during"
     r")"
 )
 _DURABLE_TYPES = frozenset(
@@ -121,7 +136,7 @@ def score_note_quality(
         }
 
     cleaned = clean_note_body(note.content)
-    is_chatter = bool(_LOW_SIGNAL_CHATTER_RE.search(cleaned))
+    is_chatter = bool(_LOW_SIGNAL_CHATTER_RE.search(f"{note.metadata.title} {cleaned}"))
     if (
         len(cleaned) < 160
         and note.metadata.evidence_status == "unknown"

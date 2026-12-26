@@ -288,9 +288,19 @@ def create_server(settings: Settings | None = None) -> FastMCP:
 
     @contextlib.asynccontextmanager
     async def _lifespan(_server: FastMCP[Any]) -> AsyncIterator[None]:
+        warmup_task: asyncio.Task[int] | None = None
+        if hasattr(service, "vault") and hasattr(service.vault, "warm_index"):
+            warmup_task = asyncio.create_task(
+                asyncio.to_thread(service.vault.warm_index)
+            )
         try:
             yield
         finally:
+            if warmup_task is not None:
+                if not warmup_task.done():
+                    warmup_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await warmup_task
             if hasattr(service, "close"):
                 service.close()
             flush_telemetry()

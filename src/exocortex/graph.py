@@ -39,6 +39,14 @@ _LABELS = {
 _LUCENE_SPECIAL_RE = re.compile(r'([+\-!(){}\[\]^"~*?:\\/]|&&|\|\|)')
 _LUCENE_BOOL_RE = re.compile(r"\b(AND|OR|NOT|TO)\b")
 _MAX_LUCENE_QUERY_CHARS = 1000
+_SEARCH_NODE_PROJECTION = (
+    "node {.id, .title, .note_type, .space_id, .path, .content, .confidence, "
+    ".labels, .evidence_status, .recommendation_state, .knowledge_level, "
+    ".pattern_key, .scope_json, .claims_json, .actions_json}"
+)
+_GRAPH_NODE_FIELDS = (
+    "{.id, .title, .note_type, .space_id, .recommendation_state, .confidence}"
+)
 
 
 def _escape_lucene_query(query: str) -> str:
@@ -326,11 +334,12 @@ class Neo4jStore:
                 "WHERE node.superseded_by IS NULL "
                 "AND coalesce(node.recommendation_state, 'active') <> 'quarantined' "
                 "AND ($allowed_spaces IS NULL OR node.space_id IN $allowed_spaces) "
-                "OPTIONAL MATCH (node)-[:DERIVED_FROM]->(source:Source) "
-                "OPTIONAL MATCH (node)-[:LINKS_TO|TAGGED_WITH]->(related) "
-                "RETURN node, score, collect(DISTINCT source) AS sources, "
-                "count(DISTINCT related) AS graph_score "
-                "ORDER BY score DESC LIMIT $limit"
+                "WITH node, score "
+                "ORDER BY score DESC "
+                "LIMIT $limit "
+                f"RETURN {_SEARCH_NODE_PROJECTION} AS node, score, "
+                "[(node)-[:DERIVED_FROM]->(source:Source) | source] AS sources, "
+                "COUNT { (node)-[:LINKS_TO|TAGGED_WITH]->() } AS graph_score"
             ),
             search_query=safe_query,
             allowed_spaces=allowed_spaces,
@@ -355,10 +364,9 @@ class Neo4jStore:
                 "WHERE node.superseded_by IS NULL "
                 "AND coalesce(node.recommendation_state, 'active') <> 'quarantined' "
                 "AND ($allowed_spaces IS NULL OR node.space_id IN $allowed_spaces) "
-                "OPTIONAL MATCH (node)-[:DERIVED_FROM]->(source:Source) "
-                "OPTIONAL MATCH (node)-[:LINKS_TO|TAGGED_WITH]->(related) "
-                "RETURN node, score, collect(DISTINCT source) AS sources, "
-                "count(DISTINCT related) AS graph_score "
+                f"RETURN {_SEARCH_NODE_PROJECTION} AS node, score, "
+                "[(node)-[:DERIVED_FROM]->(source:Source) | source] AS sources, "
+                "COUNT { (node)-[:LINKS_TO|TAGGED_WITH]->() } AS graph_score "
                 "ORDER BY score DESC"
             ),
             embedding=embedding,
@@ -371,8 +379,8 @@ class Neo4jStore:
         """Return one projected note by its canonical identifier."""
         records = self._run_search(
             "MATCH (node:Note {id: $note_id}) "
-            "OPTIONAL MATCH (node)-[:DERIVED_FROM]->(source:Source) "
-            "RETURN node, 1.0 AS score, collect(source) AS sources",
+            f"RETURN {_SEARCH_NODE_PROJECTION} AS node, 1.0 AS score, "
+            "[(node)-[:DERIVED_FROM]->(source:Source) | source] AS sources",
             note_id=note_id,
         )
         return _result_from_record(records[0]) if records else None
@@ -406,7 +414,8 @@ class Neo4jStore:
             "AND coalesce(neighbor.recommendation_state, 'active') <> 'quarantined' "
             "AND neighbor.note_type IN $target_types "
             "AND ($allowed_spaces IS NULL OR neighbor.space_id IN $allowed_spaces) "
-            "RETURN center, type(rel) AS rel_type, neighbor "
+            f"RETURN center {_GRAPH_NODE_FIELDS} AS center, type(rel) AS rel_type, "
+            f"neighbor {_GRAPH_NODE_FIELDS} AS neighbor "
             "LIMIT $limit"
         )
         rows = self._run_search(
@@ -498,7 +507,7 @@ class Neo4jStore:
                 "ORDER BY shared DESC, coalesce(peer.confidence, 0.0) DESC "
                 "WITH center, collect(peer)[0..30] AS peers "
                 "UNWIND ([center] + peers) AS n "
-                "RETURN DISTINCT n",
+                f"RETURN DISTINCT n {_GRAPH_NODE_FIELDS} AS n",
                 focus_id=focus_id,
                 allowed_spaces=allowed_spaces,
             )
@@ -509,7 +518,7 @@ class Neo4jStore:
                 "AND coalesce(n.recommendation_state, 'active') <> 'quarantined' "
                 "AND ($allowed_spaces IS NULL OR n.space_id IN $allowed_spaces) "
                 "AND NOT toLower(n.title) STARTS WITH 'antigravity session ' "
-                "RETURN n "
+                f"RETURN n {_GRAPH_NODE_FIELDS} AS n "
                 "ORDER BY CASE WHEN n.recommendation_state = 'active' "
                 "THEN 0 ELSE 1 END, "
                 "CASE WHEN n.note_type IN "

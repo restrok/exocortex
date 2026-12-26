@@ -83,3 +83,4 @@ def test_run_cycle_persists_bounded_status(tmp_path: Path) -> None:
     assert status["indexed"] == 2
     assert status["phases"]["fallback_retry"]["status"] == "completed"
     assert (settings.state_dir / "learning-status.json").exists()
+    assert (settings.state_dir / "scheduler-heartbeat").exists()

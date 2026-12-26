@@ -125,6 +125,13 @@ class Vault:
                     break
         return found
 
+    def warm_index(self) -> int:
+        """Populate _id_to_path and _path_cache by scanning all Vault notes once."""
+        count = 0
+        for _ in self.iter_notes():
+            count += 1
+        return count
+
     def find_by_source_hash(
         self,
         source_hash: str,
