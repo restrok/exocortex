@@ -102,3 +102,21 @@ Registro incremental de checkpoints, resultados de verificación y bloqueos exte
 - Add a CI integration job with ephemeral `neo4j:5.26.0-community` + mocked/live Ollama `nomic-embed-text` smoke tests (including vector dimension migration detection).
 - Un-ignore `uv.lock` and use `uv run --frozen` in CI + multi-stage `Dockerfile`.
 - Incrementally extract cohesive submodules from `src/exocortex/service.py` (`search.py`, `reflection.py`, `intents.py`) preserving backward-compatible re-exports.
+
+---
+
+## Loop 6.5 — Autonomous Memory Curator, O(k) Search & Real Connected Graph
+
+- **Branch:** `feat/auto-curator-fast-search-real-graph`
+- **Problem diagnosed on live homelab stack (1,395 Vault notes / 1,461 Neo4j nodes):**
+  - Only **3 `LINKS_TO` edges** existed in Neo4j vs **6,583 `TAGGED_WITH`**, **4,922 `ASSERTS`**, **107 `JUSTIFIES_STEP`**, **5 `CONTRADICTS`** — making the old `LINKS_TO`-only graph disconnected bubbles.
+  - `Vault.get_many()` scanned all 1,395 Markdown files on every search (~745–1,141 ms latency vs 14–17 ms Ollama embedding).
+  - **1,085/1,395 notes (78%)** were `penalized` (including 535 `confirmed_success` + 90 `decision` notes) and 55 had generic `"Antigravity session ... segment ..."` titles.
+  - **66 orphan nodes** in Neo4j absent from the Vault.
+- **Changes implemented:**
+  - `Vault.get_many()` O(k) lookup via `_id_to_path` + `_verified_paths` cache (`scan_count == 0` on warm cache).
+  - New `src/exocortex/curator.py` (338 LOC): deterministic, zero-LLM-cost autonomous curation (quality score, security quarantine lock for injections/secrets, auto-retitling of generic session/chat titles, duplicate task & low-signal chatter archival), wired into `scheduler.py` nightly cycle, `brainctl curate`, and `POST /api/admin/curate`.
+  - Real topic/relation Neo4j graph (`Neo4jStore.get_topic_graph` over `LINKS_TO`, `JUSTIFIES_WORKFLOW`, `CONTRADICTS`, and `SHARED_LABEL`) + `find_and_prune_orphans` (`brainctl reconcile-orphans`, `POST /api/admin/reconcile-orphans`).
+  - Split `dashboard_debug.py` (273 LOC) with `timings_ms` and skipping redundant Vault scans when Neo4j fulltext returns hits.
+  - Upgraded console UI (`dashboard_ui.py` 266 LOC + `dashboard_js.py` 479 LOC): pan/zoom/drag real topic graph with auto-cooling & dark-pill labels, Note Inspector modal (`GET /api/notes/{id}`), latency breakdown pills, Triage text search + clean previews, and Auto-Curate / Prune Orphans buttons.
+- **Offline verification (`make check`):** **226 passed in 4.91s**, 0 ruff/format/mypy/bandit issues.

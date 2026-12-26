@@ -124,6 +124,29 @@ def run_cycle(service: BrainService, settings: Settings) -> dict[str, object]:
             ingest_progress.get("records_failed"),
         )
 
+        if hasattr(service, "vault"):
+            _start_phase(settings, status, "curate")
+            _LOGGER.info("Learning phase started phase=curate")
+            from exocortex.curator import curate_vault
+
+            curate_result = curate_vault(service, apply=True)
+            status["curate"] = curate_result
+            _finish_phase(
+                settings,
+                status,
+                "curate",
+                {
+                    "status": "completed",
+                    "promoted": curate_result["counts"]["promoted"],
+                    "retitled": curate_result["counts"]["retitled"],
+                    "archived": (
+                        curate_result["counts"]["archived_low_signal"]
+                        + curate_result["counts"]["archived_duplicate"]
+                    ),
+                },
+            )
+            _LOGGER.info("Learning phase finished phase=curate")
+
         _start_phase(settings, status, "sync")
         _LOGGER.info("Learning phase started phase=sync")
         indexed = service.sync(embed=True)

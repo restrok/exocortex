@@ -26,6 +26,7 @@ class Vault:
         self._root = root
         self._path_cache: dict[Path, tuple[int, int, VaultNote]] = {}
         self._id_to_path: dict[str, Path] = {}
+        self._verified_paths: set[Path] = set()
 
     def ensure_exists(self) -> None:
         """Create the Vault directory."""
@@ -50,12 +51,15 @@ class Vault:
         vault_root = self._root.resolve()
         for path in sorted(self._root.rglob("*.md")):
             if path.is_symlink():
+                self._verified_paths.discard(path)
                 continue
-            try:
-                if not path.resolve().is_relative_to(vault_root):
+            if path not in self._verified_paths:
+                try:
+                    if not path.resolve().is_relative_to(vault_root):
+                        continue
+                except OSError:
                     continue
-            except OSError:
-                continue
+                self._verified_paths.add(path)
             note = self._read_path(path)
             if note and (
                 target_spaces is None or note.metadata.space_id in target_spaces
@@ -84,19 +88,42 @@ class Vault:
         space_id: str | None = None,
         space_ids: list[str] | set[str] | tuple[str, ...] | str | None = None,
     ) -> dict[str, VaultNote]:
-        """Find several notes with one canonical-vault scan."""
+        """Resolve notes in O(k) via _id_to_path, scanning only on cache misses."""
         requested = {str(note_id) for note_id in note_ids}
         if not requested:
             return {}
-        if space_ids is not None:
-            notes_iter = self.iter_notes(space_ids=space_ids, space_id=space_id)
-        else:
-            notes_iter = self.iter_notes(space_id)
-        return {
-            str(note.metadata.id): note
-            for note in notes_iter
-            if str(note.metadata.id) in requested
-        }
+        target_spaces: set[str] | None = None
+        raw_spaces = space_ids if space_ids is not None else space_id
+        if raw_spaces is not None:
+            if isinstance(raw_spaces, str):
+                target_spaces = {raw_spaces}
+            elif isinstance(raw_spaces, (list, set, tuple)):
+                target_spaces = set(raw_spaces)
+
+        found: dict[str, VaultNote] = {}
+        missing: set[str] = set()
+        for target_id in requested:
+            cached_path = self._id_to_path.get(target_id)
+            if cached_path is not None and cached_path.exists():
+                note = self._read_path(cached_path)
+                if note is not None and str(note.metadata.id) == target_id:
+                    if target_spaces is None or note.metadata.space_id in target_spaces:
+                        found[target_id] = note
+                    continue
+                self._id_to_path.pop(target_id, None)
+            missing.add(target_id)
+
+        if not missing:
+            return found
+
+        for note in self.iter_notes(space_ids=space_ids, space_id=space_id):
+            nid = str(note.metadata.id)
+            if nid in missing:
+                found[nid] = note
+                missing.discard(nid)
+                if not missing:
+                    break
+        return found
 
     def find_by_source_hash(
         self,
@@ -240,6 +267,7 @@ class Vault:
         if resolved_path.exists():
             resolved_path.unlink()
         self._path_cache.pop(resolved_path, None)
+        self._verified_paths.discard(resolved_path)
         self._id_to_path.pop(str(note.metadata.id), None)
         return True
 

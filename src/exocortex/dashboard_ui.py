@@ -1,10 +1,12 @@
 # ruff: noqa: E501
-"""Standalone dark-mode HTML/CSS/JS renderer for the Exocortex Console."""
+"""Standalone dark-mode HTML/CSS renderer for the Exocortex Operational Console."""
 
 from __future__ import annotations
 
 import json
 from typing import Any
+
+from exocortex.dashboard_js import CONSOLE_JS
 
 
 def _safe_script_json(payload: dict[str, Any]) -> str:
@@ -39,7 +41,7 @@ def render_console_html(initial_data: dict[str, Any]) -> str:
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
       line-height: 1.5; min-height: 100vh;
     }}
-    .container {{ max-width: 1240px; margin: 0 auto; }}
+    .container {{ max-width: 1280px; margin: 0 auto; }}
     header {{
       display: flex; justify-content: space-between; align-items: center;
       padding-bottom: 18px; border-bottom: 1px solid var(--border); margin-bottom: 18px;
@@ -67,7 +69,7 @@ def render_console_html(initial_data: dict[str, Any]) -> str:
       padding: 6px 12px; border-radius: 8px; font-size: 0.78rem; cursor: pointer;
     }}
     .btn:hover {{ background: var(--hover); border-color: #52525b; }}
-    .btn-sm {{ padding: 3px 8px; font-size: 0.7rem; border-radius: 6px; }}
+    .btn-sm {{ padding: 4px 9px; font-size: 0.72rem; border-radius: 6px; }}
     .btn-danger {{ color: var(--rose); border-color: rgba(244,63,94,.35); }}
     .btn-primary {{ background: #4f46e5; border-color: #6366f1; color: #fff; }}
     .tabs {{
@@ -108,9 +110,24 @@ def render_console_html(initial_data: dict[str, Any]) -> str:
     th, td {{ text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }}
     th {{ color: var(--muted); font-size: 0.7rem; text-transform: uppercase; }}
     #graph-canvas {{
-      width: 100%; height: 420px; border-radius: 10px; display: block;
-      background: radial-gradient(circle at center, #18181f 0%, #0c0c0e 100%);
-      border: 1px solid var(--border);
+      width: 100%; height: 480px; border-radius: 10px; display: block;
+      background: radial-gradient(circle at center, #16161d 0%, #09090d 100%);
+      border: 1px solid var(--border); cursor: grab;
+    }}
+    .legend {{ display: flex; gap: 12px; flex-wrap: wrap; font-size: 0.72rem; color: var(--muted); margin-top: 8px; }}
+    .dot {{ display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 4px; }}
+    .modal-backdrop {{
+      position: fixed; inset: 0; background: rgba(0,0,0,0.72); display: flex;
+      align-items: center; justify-content: center; padding: 20px; z-index: 50;
+    }}
+    .modal {{
+      background: var(--card); border: 1px solid var(--border); border-radius: 14px;
+      max-width: 780px; width: 100%; max-height: 82vh; overflow-y: auto; padding: 22px;
+    }}
+    .modal pre {{
+      white-space: pre-wrap; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.78rem; color: #e4e4e7; background: #09090b; border: 1px solid var(--border);
+      padding: 14px; border-radius: 8px; margin-top: 12px; line-height: 1.55;
     }}
     .panel-hidden {{ display: none; }}
     .notice {{ font-size: 0.76rem; color: var(--muted); margin-top: 6px; }}
@@ -161,9 +178,14 @@ def render_console_html(initial_data: dict[str, Any]) -> str:
 
     <section id="tab-triage" class="panel-hidden">
       <div class="card">
-        <div class="row">
+        <div class="row" style="align-items:center;">
           <div class="chips" id="triage-filters"></div>
-          <button class="btn btn-sm" onclick="loadTriage()">Reload Queue</button>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+            <input id="triage-q" class="input" style="width:180px;" placeholder="Filter text..." onkeydown="if(event.key==='Enter')loadTriage()" />
+            <button class="btn btn-sm btn-primary" onclick="runAutoCurate()">Auto-Curate Vault</button>
+            <button class="btn btn-sm" onclick="runPruneOrphans()">Prune Orphans</button>
+            <button class="btn btn-sm" onclick="loadTriage()">Reload</button>
+          </div>
         </div>
         <div id="triage-summary" class="notice"></div>
       </div>
@@ -173,7 +195,7 @@ def render_console_html(initial_data: dict[str, Any]) -> str:
     <section id="tab-debugger" class="panel-hidden">
       <div class="card">
         <div class="row" style="align-items:center;">
-          <input id="dbg-query" class="input" style="flex:1;min-width:220px;" placeholder="Test query through Exocortex hybrid pipeline..." />
+          <input id="dbg-query" class="input" style="flex:1;min-width:220px;" placeholder="Test query through Exocortex hybrid pipeline..." onkeydown="if(event.key==='Enter')runDebugSearch()" />
           <input id="dbg-space" class="input" style="width:140px;" placeholder="space_id (opt)" />
           <select id="dbg-mode">
             <option value="conservative">conservative</option>
@@ -181,6 +203,7 @@ def render_console_html(initial_data: dict[str, Any]) -> str:
           </select>
           <button class="btn btn-primary" onclick="runDebugSearch()">Trace Search</button>
         </div>
+        <div id="dbg-timings" style="margin-top:10px;display:flex;gap:6px;flex-wrap:wrap;"></div>
         <div id="dbg-meta" class="notice"></div>
       </div>
       <div class="card" style="overflow-x:auto;">
@@ -194,296 +217,49 @@ def render_console_html(initial_data: dict[str, Any]) -> str:
     <section id="tab-graph" class="panel-hidden">
       <div class="card">
         <div class="row" style="align-items:center;">
-          <select id="graph-focus" onchange="loadGraph()"><option value="">All projects & repositories</option></select>
-          <span id="graph-source" class="badge">vault</span>
-          <button class="btn btn-sm" onclick="loadGraph()">Reload Graph</button>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+            <select id="graph-topic" onchange="document.getElementById('graph-focus').value='';loadGraph()"><option value="">Top topic...</option></select>
+            <select id="graph-focus" onchange="loadGraph()"><option value="">Focus by topic hub</option></select>
+            <span id="graph-source" class="badge">neo4j</span>
+          </div>
+          <div style="display:flex;gap:6px;">
+            <button class="btn btn-sm" onclick="zoomGraph(1.2)">+</button>
+            <button class="btn btn-sm" onclick="zoomGraph(0.83)">-</button>
+            <button class="btn btn-sm" onclick="resetGraphView()">Reset</button>
+            <button class="btn btn-sm" onclick="loadGraph()">Reload</button>
+          </div>
+        </div>
+        <div class="legend">
+          <span><i class="dot" style="background:#f59e0b;"></i>project</span>
+          <span><i class="dot" style="background:#10b981;"></i>decision</span>
+          <span><i class="dot" style="background:#f43f5e;"></i>incident</span>
+          <span><i class="dot" style="background:#8b5cf6;"></i>pattern</span>
+          <span><i class="dot" style="background:#06b6d4;"></i>workflow</span>
+          <span><i class="dot" style="background:#3b82f6;"></i>task</span>
+          <span class="mono">| drag bg to pan • scroll to zoom • click node to inspect</span>
         </div>
       </div>
       <canvas id="graph-canvas"></canvas>
-      <div id="graph-inspector" class="card notice">Click a node to inspect its details and linked context.</div>
+      <div id="graph-inspector" class="card notice" style="margin-top:12px;">Click a node to inspect its content and relationships.</div>
     </section>
+  </div>
+
+  <div id="note-modal" class="modal-backdrop panel-hidden" onclick="if(event.target===this)closeNoteModal()">
+    <div class="modal">
+      <div class="row">
+        <strong id="modal-title" style="font-size:1.05rem;"></strong>
+        <button class="btn btn-sm" onclick="closeNoteModal()">Close</button>
+      </div>
+      <div id="modal-meta" class="mono" style="margin-top:6px;"></div>
+      <div id="modal-tags" style="margin-top:8px;display:flex;gap:5px;flex-wrap:wrap;"></div>
+      <div id="modal-actions" style="margin-top:10px;display:flex;gap:6px;"></div>
+      <pre id="modal-body"></pre>
+    </div>
   </div>
 
   <script>
     let currentData = {initial_json};
-    let activeFilter = null;
-    let activeTab = 'overview';
-    let triageState = 'all';
-    let showAdmin = false;
-    let graphAnimId = null;
-    let graphNodes = [];
-    let graphEdges = [];
-    let selectedNode = null;
-
-    const COLORS = {{
-      project: '#f59e0b', repository: '#64748b', decision: '#10b981',
-      incident: '#f43f5e', pattern: '#8b5cf6', workflow: '#06b6d4',
-      task: '#3b82f6', system: '#06b6d4', command: '#ec4899'
-    }};
-
-    function esc(v) {{
-      return String(v ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;')
-        .replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
-    }}
-    function colorOf(k) {{ return COLORS[k] || '#6366f1'; }}
-
-    function switchTab(tab) {{
-      activeTab = tab;
-      document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
-      ['overview','triage','debugger','graph'].forEach(t => {{
-        document.getElementById('tab-' + t).classList.toggle('panel-hidden', t !== tab);
-      }});
-      if (tab === 'graph') {{ loadGraph(); }}
-      else if (graphAnimId) {{ cancelAnimationFrame(graphAnimId); graphAnimId = null; }}
-      if (tab === 'triage') {{ loadTriage(); }}
-    }}
-
-    function toggleAdmin() {{
-      showAdmin = document.getElementById('admin-toggle').checked;
-      refreshOverview();
-    }}
-
-    function renderOverview(data) {{
-      currentData = data;
-      const ok = data.status === 'ok';
-      const sb = document.getElementById('status-badge');
-      sb.className = ok ? 'badge badge-ok' : 'badge badge-bad';
-      sb.textContent = ok ? 'SYSTEM OPERATIONAL' : 'SYSTEM DEGRADED';
-      document.getElementById('last-sync').textContent = 'Synced ' + new Date().toLocaleTimeString();
-      document.getElementById('kpi-total').textContent = String(data.vault.total_notes ?? 0);
-      document.getElementById('kpi-active').textContent = String((data.vault.by_state || {{}}).active || 0);
-      const emb = (data.components || {{}}).ollama_local || {{}};
-      const llm = (data.components || {{}}).ollama_cloud || {{}};
-      document.getElementById('kpi-emb').textContent = emb.model || 'unconfigured';
-      document.getElementById('kpi-emb-sub').textContent = emb.base_url === '[redacted]' ? 'Endpoint hidden (admin toggle)' : (emb.base_url || 'default');
-      document.getElementById('kpi-llm').textContent = llm.model || 'unconfigured';
-
-      const sg = document.getElementById('services-grid');
-      sg.textContent = '';
-      Object.entries(data.components || {{}}).forEach(([k, comp]) => {{
-        const card = document.createElement('div');
-        card.className = 'card';
-        const compOk = comp.status === 'ok' || comp.status === 'online';
-        card.innerHTML = `<div class="row"><strong>${{esc(comp.label || k)}}</strong><span class="badge ${{compOk ? 'badge-ok' : 'badge-bad'}}">${{esc(comp.status)}}</span></div><div class="mono" style="margin-top:6px;">${{esc(comp.uri || comp.base_url || comp.path || '')}}</div>`;
-        sg.appendChild(card);
-      }});
-
-      const bar = document.getElementById('treemap-bar');
-      const chips = document.getElementById('breakdown-chips');
-      bar.textContent = ''; chips.textContent = '';
-      const types = data.vault.by_type || {{}};
-      const states = data.vault.by_state || {{}};
-      Object.entries(types).forEach(([t, c]) => {{
-        const seg = document.createElement('div');
-        seg.className = 'bar-seg';
-        seg.style.flex = String(c);
-        seg.style.background = colorOf(t);
-        seg.style.opacity = (!activeFilter || activeFilter === t) ? '1' : '0.25';
-        seg.onclick = () => {{ activeFilter = activeFilter === t ? null : t; renderOverview(currentData); }};
-        bar.appendChild(seg);
-        const ch = document.createElement('button');
-        ch.className = 'chip' + (activeFilter === t ? ' active' : '');
-        ch.textContent = `${{t}}: ${{c}}`;
-        ch.onclick = () => {{ activeFilter = activeFilter === t ? null : t; renderOverview(currentData); }};
-        chips.appendChild(ch);
-      }});
-      Object.entries(states).forEach(([s, c]) => {{
-        const ch = document.createElement('button');
-        ch.className = 'chip' + (activeFilter === s ? ' active' : '');
-        ch.textContent = `state:${{s}} (${{c}})`;
-        ch.onclick = () => {{ activeFilter = activeFilter === s ? null : s; renderOverview(currentData); }};
-        chips.appendChild(ch);
-      }});
-
-      const list = document.getElementById('notes-list');
-      list.textContent = '';
-      let notes = data.recent_notes || [];
-      if (activeFilter) notes = notes.filter(n => n.type === activeFilter || n.state === activeFilter);
-      if (!notes.length) {{
-        const empty = document.createElement('div');
-        empty.className = 'card notice';
-        empty.textContent = 'No memories match the current filter.';
-        list.appendChild(empty);
-        return;
-      }}
-      notes.forEach(n => {{
-        const el = document.createElement('div');
-        el.className = 'list-item';
-        const tags = (n.labels || []).map(l => `<span class="badge">#${{esc(l)}}</span>`).join(' ');
-        el.innerHTML = `<div class="row"><strong>${{esc(n.title)}}</strong><div><span class="badge">${{esc(n.type)}}</span> <span class="badge badge-warn">${{esc(n.state)}}</span> <span class="badge">${{esc(n.confidence)}}</span></div></div><div class="sub" style="margin-top:6px;">${{esc(n.preview || '')}}</div><div style="margin-top:8px;">${{tags}}</div>`;
-        list.appendChild(el);
-      }});
-    }}
-
-    async function refreshOverview() {{
-      const url = showAdmin ? '/api/dashboard?admin=1' : '/api/dashboard';
-      const res = await fetch(url);
-      if (res.ok) renderOverview(await res.json());
-    }}
-
-    async function loadTriage() {{
-      const filters = document.getElementById('triage-filters');
-      filters.textContent = '';
-      ['all','quarantined','penalized','superseded','obsolete_task'].forEach(s => {{
-        const b = document.createElement('button');
-        b.className = 'chip' + (triageState === s ? ' active' : '');
-        b.textContent = s;
-        b.onclick = () => {{ triageState = s; loadTriage(); }};
-        filters.appendChild(b);
-      }});
-      const res = await fetch('/api/triage?state=' + encodeURIComponent(triageState));
-      if (!res.ok) return;
-      const payload = await res.json();
-      const c = payload.counts || {{}};
-      document.getElementById('triage-summary').textContent =
-        `quarantined: ${{c.quarantined||0}} | penalized: ${{c.penalized||0}} | superseded: ${{c.superseded||0}} | obsolete_tasks: ${{c.obsolete_task||0}} (of ${{c.total_tasks||0}} tasks)`;
-      const list = document.getElementById('triage-list');
-      list.textContent = '';
-      (payload.items || []).forEach(item => {{
-        const el = document.createElement('div');
-        el.className = 'list-item';
-        const head = document.createElement('div');
-        head.className = 'row';
-        head.innerHTML = `<div><strong>${{esc(item.title)}}</strong> <span class="badge">${{esc(item.type)}}</span> <span class="badge badge-warn">${{esc(item.state)}}</span> <span class="badge">${{esc(item.space_id)}}</span><div class="mono" style="margin-top:4px;">reason: ${{esc(item.reason)}} | conf: ${{esc(item.confidence)}}</div></div>`;
-        const btns = document.createElement('div');
-        btns.style.display = 'flex'; btns.style.gap = '6px';
-        [['Promote', () => noteAction(item.id, 'promote', 'POST')],
-         ['Archive', () => noteAction(item.id, 'archive', 'POST')],
-         ['Tags', () => promptTags(item.id, item.manual_labels || [])],
-         ['Delete', () => {{ if (confirm('Delete note permanently?')) noteAction(item.id, '', 'DELETE'); }}]
-        ].forEach(([lbl, fn]) => {{
-          const bt = document.createElement('button');
-          bt.className = 'btn btn-sm' + (lbl === 'Delete' ? ' btn-danger' : '');
-          bt.textContent = lbl;
-          bt.onclick = fn;
-          btns.appendChild(bt);
-        }});
-        head.appendChild(btns);
-        el.appendChild(head);
-        list.appendChild(el);
-      }});
-    }}
-
-    async function noteAction(id, action, method, body) {{
-      const path = action ? `/api/notes/${{encodeURIComponent(id)}}/${{action}}` : `/api/notes/${{encodeURIComponent(id)}}`;
-      const res = await fetch(path, {{
-        method,
-        headers: body ? {{'Content-Type':'application/json'}} : {{}},
-        body: body ? JSON.stringify(body) : undefined
-      }});
-      if (res.ok) {{ loadTriage(); refreshOverview(); }}
-    }}
-    function promptTags(id, current) {{
-      const raw = prompt('Comma-separated tags:', current.join(', '));
-      if (raw !== null) noteAction(id, 'tags', 'PATCH', {{tags: raw.split(',').map(s => s.trim()).filter(Boolean)}});
-    }}
-
-    async function runDebugSearch() {{
-      const query = document.getElementById('dbg-query').value.trim();
-      if (!query) return;
-      const space = document.getElementById('dbg-space').value.trim() || null;
-      const mode = document.getElementById('dbg-mode').value;
-      const res = await fetch('/api/debug/search', {{
-        method: 'POST', headers: {{'Content-Type':'application/json'}},
-        body: JSON.stringify({{query, space_id: space, answer_mode: mode}})
-      }});
-      if (!res.ok) return;
-      const data = await res.json();
-      document.getElementById('dbg-meta').textContent = `status=${{data.status}} | embedding_model=${{data.embedding_model}} | degraded=${{data.embedding_degraded}} | candidates=${{(data.candidates||[]).length}}`;
-      const tbody = document.getElementById('dbg-rows');
-      tbody.textContent = '';
-      (data.candidates || []).forEach(r => {{
-        const tr = document.createElement('tr');
-        tr.innerHTML = `<td>${{esc(r.title)}}</td><td>${{esc(r.type)}}</td><td>${{esc(r.space_id)}}</td><td>${{esc(r.state)}}</td><td>${{esc(r.semantic_score)}}</td><td>${{esc(r.lexical_score)}}</td><td>${{esc(r.graph_hops)}}</td><td>${{esc(r.final_score)}}</td><td><span class="badge ${{r.included ? 'badge-ok' : 'badge-bad'}}">${{esc(r.bucket)}}</span></td><td class="mono">${{esc((r.reasons||[]).join(', '))}}</td>`;
-        tbody.appendChild(tr);
-      }});
-    }}
-
-    async function loadGraph() {{
-      const focus = document.getElementById('graph-focus').value;
-      const url = focus ? '/api/graph?focus_id=' + encodeURIComponent(focus) : '/api/graph';
-      const res = await fetch(url);
-      if (!res.ok) return;
-      const data = await res.json();
-      document.getElementById('graph-source').textContent = 'source: ' + (data.source || 'vault');
-      const sel = document.getElementById('graph-focus');
-      const prev = sel.value;
-      sel.textContent = '';
-      const def = document.createElement('option');
-      def.value = ''; def.textContent = 'All projects & repositories';
-      sel.appendChild(def);
-      (data.available_focuses || []).forEach(f => {{
-        const o = document.createElement('option');
-        o.value = f.id; o.textContent = `${{f.title}} (${{f.type}})`;
-        sel.appendChild(o);
-      }});
-      sel.value = prev;
-      initRealGraph(data.nodes || [], data.edges || []);
-    }}
-
-    function initRealGraph(nodes, edges) {{
-      const canvas = document.getElementById('graph-canvas');
-      const ctx = canvas.getContext('2d');
-      const rect = canvas.getBoundingClientRect();
-      const dpr = window.devicePixelRatio || 1;
-      const w = Math.max(rect.width, 320), h = 420;
-      canvas.width = w * dpr; canvas.height = h * dpr;
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      graphNodes = nodes.map((n, i) => {{
-        const ang = (Math.PI * 2 * i) / (nodes.length || 1);
-        const rad = Math.min(w, h) * 0.32;
-        return {{...n, x: w/2 + Math.cos(ang)*rad, y: h/2 + Math.sin(ang)*rad, vx: 0, vy: 0, r: (n.type==='project'||n.type==='repository') ? 22 : 14}};
-      }});
-      const byId = Object.fromEntries(graphNodes.map(n => [n.id, n]));
-      graphEdges = edges.filter(e => byId[e.source] && byId[e.target]);
-      canvas.onclick = (ev) => {{
-        const b = canvas.getBoundingClientRect();
-        const mx = ev.clientX - b.left, my = ev.clientY - b.top;
-        selectedNode = graphNodes.find(n => Math.hypot(n.x-mx, n.y-my) <= n.r + 6) || null;
-        const insp = document.getElementById('graph-inspector');
-        if (selectedNode) {{
-          insp.textContent = `${{selectedNode.title}} | type=${{selectedNode.type}} | space_id=${{selectedNode.space_id}} | state=${{selectedNode.state}} | conf=${{selectedNode.confidence}}`;
-        }}
-      }};
-      if (graphAnimId) cancelAnimationFrame(graphAnimId);
-      function tick() {{
-        for (let i=0;i<graphNodes.length;i++) {{
-          const a = graphNodes[i];
-          a.vx += (w/2 - a.x)*0.002; a.vy += (h/2 - a.y)*0.002;
-          for (let j=i+1;j<graphNodes.length;j++) {{
-            const b = graphNodes[j];
-            const dx=b.x-a.x, dy=b.y-a.y, d=Math.hypot(dx,dy)||1;
-            if (d<90) {{ const f=(90-d)*0.04; a.vx-=(dx/d)*f; a.vy-=(dy/d)*f; b.vx+=(dx/d)*f; b.vy+=(dy/d)*f; }}
-          }}
-        }}
-        graphEdges.forEach(e => {{
-          const a=byId[e.source], b=byId[e.target];
-          const dx=b.x-a.x, dy=b.y-a.y, d=Math.hypot(dx,dy)||1, f=(d-110)*0.015;
-          a.vx+=(dx/d)*f; a.vy+=(dy/d)*f; b.vx-=(dx/d)*f; b.vy-=(dy/d)*f;
-        }});
-        ctx.clearRect(0,0,w,h);
-        graphEdges.forEach(e => {{
-          const a=byId[e.source], b=byId[e.target];
-          ctx.beginPath(); ctx.moveTo(a.x,a.y); ctx.lineTo(b.x,b.y);
-          ctx.strokeStyle='rgba(148,163,184,0.35)'; ctx.stroke();
-        }});
-        graphNodes.forEach(n => {{
-          n.vx*=0.85; n.vy*=0.85;
-          n.x=Math.max(n.r,Math.min(w-n.r,n.x+n.vx)); n.y=Math.max(n.r,Math.min(h-n.r,n.y+n.vy));
-          ctx.beginPath(); ctx.arc(n.x,n.y,n.r,0,Math.PI*2);
-          ctx.fillStyle=colorOf(n.type); ctx.fill();
-          ctx.strokeStyle = selectedNode===n ? '#fff' : 'rgba(255,255,255,0.3)';
-          ctx.lineWidth = selectedNode===n ? 2.5 : 1; ctx.stroke();
-          ctx.fillStyle='#fff'; ctx.font='10px sans-serif'; ctx.textAlign='center';
-          ctx.fillText(n.title.slice(0,18), n.x, n.y - n.r - 4);
-        }});
-        if (activeTab === 'graph') graphAnimId = requestAnimationFrame(tick);
-      }}
-      graphAnimId = requestAnimationFrame(tick);
-    }}
-
-    renderOverview(currentData);
-    setInterval(() => {{ if (activeTab === 'overview') refreshOverview(); }}, 15000);
+    {CONSOLE_JS}
   </script>
 </body>
 </html>

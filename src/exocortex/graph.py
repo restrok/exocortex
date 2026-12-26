@@ -456,6 +456,219 @@ class Neo4jStore:
                 }
         return {"nodes": list(nodes.values()), "edges": list(edges.values())}
 
+    def get_topic_graph(
+        self,
+        topic_label: str | None = None,
+        focus_id: str | None = None,
+        allowed_spaces: list[str] | None = None,
+        limit: int = 80,
+    ) -> dict[str, Any]:
+        """Return a dense connected graph using real Neo4j relations and labels."""
+        edge_limit = max(10, min(limit, 160))
+        topic_rows = self._run_search(
+            "MATCH (n:Note)-[:TAGGED_WITH]->(l:Label) "
+            "WHERE n.superseded_by IS NULL "
+            "AND coalesce(n.recommendation_state, 'active') <> 'quarantined' "
+            "AND ($allowed_spaces IS NULL OR n.space_id IN $allowed_spaces) "
+            "RETURN l.id AS label, count(DISTINCT n) AS count "
+            "ORDER BY count DESC LIMIT 25",
+            allowed_spaces=allowed_spaces,
+        )
+        available_topics = [
+            {"label": str(row["label"]), "count": int(row["count"])}
+            for row in topic_rows
+        ]
+        active_label = topic_label or (
+            available_topics[0]["label"] if available_topics and not focus_id else None
+        )
+
+        if focus_id:
+            node_rows = self._run_search(
+                "MATCH (center:Note {id: $focus_id}) "
+                "WHERE center.superseded_by IS NULL "
+                "AND ($allowed_spaces IS NULL OR center.space_id IN $allowed_spaces) "
+                "OPTIONAL MATCH (center)-[:TAGGED_WITH]->(l:Label)"
+                "<-[:TAGGED_WITH]-(peer:Note) "
+                "WHERE peer.id <> center.id "
+                "AND peer.superseded_by IS NULL "
+                "AND coalesce(peer.recommendation_state, 'active') <> 'quarantined' "
+                "AND ($allowed_spaces IS NULL OR peer.space_id IN $allowed_spaces) "
+                "AND NOT toLower(peer.title) STARTS WITH 'antigravity session ' "
+                "WITH center, peer, count(DISTINCT l) AS shared "
+                "ORDER BY shared DESC, coalesce(peer.confidence, 0.0) DESC "
+                "WITH center, collect(peer)[0..30] AS peers "
+                "UNWIND ([center] + peers) AS n "
+                "RETURN DISTINCT n",
+                focus_id=focus_id,
+                allowed_spaces=allowed_spaces,
+            )
+        elif active_label:
+            node_rows = self._run_search(
+                "MATCH (n:Note)-[:TAGGED_WITH]->(:Label {id: $active_label}) "
+                "WHERE n.superseded_by IS NULL "
+                "AND coalesce(n.recommendation_state, 'active') <> 'quarantined' "
+                "AND ($allowed_spaces IS NULL OR n.space_id IN $allowed_spaces) "
+                "AND NOT toLower(n.title) STARTS WITH 'antigravity session ' "
+                "RETURN n "
+                "ORDER BY CASE WHEN n.recommendation_state = 'active' "
+                "THEN 0 ELSE 1 END, "
+                "CASE WHEN n.note_type IN "
+                "['decision','incident','pattern','workflow','project','repository'] "
+                "THEN 0 ELSE 1 END, "
+                "coalesce(n.confidence, 0.0) DESC "
+                "LIMIT 32",
+                active_label=active_label,
+                allowed_spaces=allowed_spaces,
+            )
+        else:
+            node_rows = []
+
+        nodes: dict[str, dict[str, Any]] = {}
+        for row in node_rows:
+            raw = row.get("n")
+            if not raw:
+                continue
+            node = dict(raw)
+            nid = str(node["id"])
+            nodes[nid] = {
+                "id": nid,
+                "title": str(node.get("title", nid)),
+                "type": str(node.get("note_type", "task")),
+                "space_id": str(node.get("space_id", "")),
+                "state": str(node.get("recommendation_state", "active")),
+                "confidence": round(float(node.get("confidence", 0.0)), 2),
+                "degree": 0,
+            }
+
+        node_ids = list(nodes)
+        edges: list[dict[str, Any]] = []
+        seen_edges: set[tuple[str, str, str]] = set()
+
+        def _add_edge(
+            src: str, dst: str, rel: str, label: str = "", weight: int = 1
+        ) -> None:
+            if src == dst or src not in nodes or dst not in nodes:
+                return
+            key = (min(src, dst), max(src, dst), rel)
+            if key in seen_edges:
+                return
+            seen_edges.add(key)
+            edges.append(
+                {
+                    "source": src,
+                    "target": dst,
+                    "relation": rel,
+                    "label": label,
+                    "weight": weight,
+                }
+            )
+            nodes[src]["degree"] += 1
+            nodes[dst]["degree"] += 1
+
+        if node_ids:
+            for row in self._run_search(
+                "MATCH (a:Note)-[:LINKS_TO]-(b:Note) "
+                "WHERE a.id IN $ids AND b.id IN $ids AND a.id < b.id "
+                "RETURN a.id AS src, b.id AS dst",
+                ids=node_ids,
+            ):
+                _add_edge(str(row["src"]), str(row["dst"]), "LINKS_TO", "links", 3)
+
+            for row in self._run_search(
+                "MATCH (a:Note)-[:ASSERTS]->(:Claim)-[:JUSTIFIES_STEP]->(b:Note) "
+                "WHERE a.id IN $ids AND b.id IN $ids AND a.id <> b.id "
+                "RETURN DISTINCT a.id AS src, b.id AS dst",
+                ids=node_ids,
+            ):
+                _add_edge(
+                    str(row["src"]),
+                    str(row["dst"]),
+                    "JUSTIFIES_WORKFLOW",
+                    "justifies",
+                    3,
+                )
+
+            for row in self._run_search(
+                "MATCH (a:Note)-[:ASSERTS]->(:Claim)-[:CONTRADICTS]-"
+                "(:Claim)<-[:ASSERTS]-(b:Note) "
+                "WHERE a.id IN $ids AND b.id IN $ids AND a.id < b.id "
+                "RETURN DISTINCT a.id AS src, b.id AS dst",
+                ids=node_ids,
+            ):
+                _add_edge(
+                    str(row["src"]), str(row["dst"]), "CONTRADICTS", "contradicts", 3
+                )
+
+            for row in self._run_search(
+                "MATCH (a:Note)-[:TAGGED_WITH]->(l:Label)<-[:TAGGED_WITH]-(b:Note) "
+                "WHERE a.id IN $ids AND b.id IN $ids AND a.id < b.id "
+                "AND ($active_label IS NULL OR l.id <> $active_label) "
+                "WITH a.id AS src, b.id AS dst, collect(DISTINCT l.id) AS shared "
+                "WHERE size(shared) >= 1 "
+                "RETURN src, dst, shared[0] AS top_label, size(shared) AS weight "
+                "ORDER BY weight DESC LIMIT $edge_limit",
+                ids=node_ids,
+                active_label=active_label,
+                edge_limit=edge_limit,
+            ):
+                _add_edge(
+                    str(row["src"]),
+                    str(row["dst"]),
+                    "SHARED_LABEL",
+                    str(row["top_label"]),
+                    int(row["weight"]),
+                )
+
+        return {
+            "active_label": active_label,
+            "available_topics": available_topics,
+            "nodes": list(nodes.values()),
+            "edges": edges,
+        }
+
+    def find_and_prune_orphans(
+        self,
+        valid_note_ids: set[str],
+        *,
+        dry_run: bool = True,
+    ) -> dict[str, Any]:
+        """Find or delete Neo4j Note nodes no longer present in the Vault."""
+        valid_list = sorted(valid_note_ids)
+        rows = self._run_search(
+            "MATCH (n:Note) WHERE NOT n.id IN $valid_ids "
+            "RETURN n.id AS id, n.title AS title, n.space_id AS space_id",
+            valid_ids=valid_list,
+        )
+        orphan_ids = [str(row["id"]) for row in rows if row.get("id")]
+        deleted = 0
+        if not dry_run and orphan_ids:
+
+            def _work(tx: Any) -> None:
+                tx.run(
+                    "MATCH (n:Note) WHERE n.id IN $orphan_ids DETACH DELETE n",
+                    orphan_ids=orphan_ids,
+                ).consume()
+
+            with self._driver.session() as session:
+                if hasattr(session, "execute_write"):
+                    session.execute_write(_work)
+                else:
+                    _work(session)
+            deleted = len(orphan_ids)
+        return {
+            "dry_run": dry_run,
+            "orphan_count": len(orphan_ids),
+            "deleted_count": deleted,
+            "samples": [
+                {
+                    "id": str(row["id"]),
+                    "title": str(row.get("title", ""))[:65],
+                    "space_id": str(row.get("space_id", "")),
+                }
+                for row in rows[:15]
+            ],
+        }
+
     def _run_search(self, statement: str, **parameters: Any) -> list[dict[str, Any]]:
         """Run a read transaction and return serializable record dictionaries."""
         with self._driver.session() as session:

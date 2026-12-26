@@ -25,12 +25,15 @@ from exocortex.config import Settings
 from exocortex.dashboard import get_dashboard_data, render_dashboard_html
 from exocortex.dashboard_ops import (
     archive_note,
+    curate_vault,
     debug_hybrid_search,
     delete_note,
     edit_note_tags,
     get_knowledge_graph,
+    get_note_detail,
     get_triage_queue,
     promote_note,
+    reconcile_neo4j_orphans,
 )
 from exocortex.logging_config import (
     get_request_id,
@@ -378,6 +381,7 @@ def create_server(settings: Settings | None = None) -> FastMCP:
         if auth_error is not None:
             return auth_error
         state = request.query_params.get("state") or None
+        search_q = request.query_params.get("q") or None
         try:
             limit = int(request.query_params.get("limit", "100"))
             offset = int(request.query_params.get("offset", "0"))
@@ -391,10 +395,57 @@ def create_server(settings: Settings | None = None) -> FastMCP:
             get_triage_queue,
             service,
             state=state,
+            q=search_q,
             limit=limit,
             offset=offset,
         )
         return JSONResponse(data, headers=_SECURITY_HEADERS)
+
+    @mcp.custom_route("/api/notes/{note_id}", methods=["GET"])
+    async def api_note_detail(request: Request) -> JSONResponse:
+        """Return full readable note details for the console inspector."""
+        auth_error = _check_request_auth(request, settings)
+        if auth_error is not None:
+            return auth_error
+        note_id = request.path_params["note_id"]
+        detail = await asyncio.to_thread(get_note_detail, service, note_id)
+        if detail is None:
+            return JSONResponse(
+                {"error": "Not found"},
+                status_code=404,
+                headers=_SECURITY_HEADERS,
+            )
+        return JSONResponse(detail, headers=_SECURITY_HEADERS)
+
+    @mcp.custom_route("/api/admin/curate", methods=["POST"])
+    async def api_admin_curate(request: Request) -> JSONResponse:
+        """Run autonomous Vault quality curation (dry-run by default)."""
+        auth_error = _check_request_auth(request, settings)
+        if auth_error is not None:
+            return auth_error
+        apply_changes = False
+        with contextlib.suppress(Exception):
+            body = await request.json()
+            if isinstance(body, dict) and isinstance(body.get("apply"), bool):
+                apply_changes = body["apply"]
+        result = await asyncio.to_thread(curate_vault, service, apply=apply_changes)
+        return JSONResponse(result, headers=_SECURITY_HEADERS)
+
+    @mcp.custom_route("/api/admin/reconcile-orphans", methods=["POST"])
+    async def api_admin_reconcile_orphans(request: Request) -> JSONResponse:
+        """Find or prune Neo4j Note nodes absent from the canonical Vault."""
+        auth_error = _check_request_auth(request, settings)
+        if auth_error is not None:
+            return auth_error
+        dry_run = True
+        with contextlib.suppress(Exception):
+            body = await request.json()
+            if isinstance(body, dict) and isinstance(body.get("dry_run"), bool):
+                dry_run = body["dry_run"]
+        result = await asyncio.to_thread(
+            reconcile_neo4j_orphans, service, dry_run=dry_run
+        )
+        return JSONResponse(result, headers=_SECURITY_HEADERS)
 
     @mcp.custom_route("/api/notes/{note_id}/promote", methods=["POST"])
     async def api_note_promote(request: Request) -> JSONResponse:
@@ -525,14 +576,16 @@ def create_server(settings: Settings | None = None) -> FastMCP:
         if auth_error is not None:
             return auth_error
         focus_id = request.query_params.get("focus_id") or None
+        topic_label = request.query_params.get("topic_label") or None
         space_id = request.query_params.get("space_id") or None
         try:
-            limit = int(request.query_params.get("limit", "120"))
+            limit = int(request.query_params.get("limit", "80"))
         except ValueError:
-            limit = 120
+            limit = 80
         data = await asyncio.to_thread(
             get_knowledge_graph,
             service,
+            topic_label=topic_label,
             focus_id=focus_id,
             space_id=space_id,
             limit=limit,
