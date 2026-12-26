@@ -217,6 +217,7 @@ def main() -> None:
     service = BrainService(settings)
     try:
         while not stop_event.is_set():
+            _touch_heartbeat(settings.state_dir)
             now = datetime.now(ZoneInfo(settings.timezone))
             if _should_run(settings.state_dir, now, settings.reflection_hour):
                 lock_path = settings.state_dir / "learning-cycle.lock"
@@ -258,8 +259,19 @@ def _mark_run(state_dir: Path, run_date: date) -> None:
     )
 
 
+def _touch_heartbeat(state_dir: Path) -> None:
+    """Persist a lightweight scheduler heartbeat timestamp atomically."""
+    state_dir.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(
+        state_dir / "scheduler-heartbeat",
+        datetime.now(UTC).isoformat() + "\n",
+        encoding="utf-8",
+    )
+
+
 def _save_run_status(settings: Settings, status: dict[str, object]) -> None:
     """Persist a bounded non-sensitive status record atomically for diagnostics."""
+    _touch_heartbeat(settings.state_dir)
     atomic_write_text(
         settings.state_dir / "learning-status.json",
         json.dumps(status, indent=2) + "\n",

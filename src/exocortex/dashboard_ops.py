@@ -71,11 +71,16 @@ def _detect_duplicate_tasks(notes: list[VaultNote]) -> dict[str, dict[str, Any]]
             continue
         matched_canon: VaultNote | None = None
         if len(seen_titles) <= 400:
+            norm_len = len(norm)
             for prev_norm, prev_note in seen_titles:
-                if (
-                    prev_note.metadata.space_id == note.metadata.space_id
-                    and SequenceMatcher(None, norm, prev_norm).ratio() >= 0.88
-                ):
+                if prev_note.metadata.space_id != note.metadata.space_id:
+                    continue
+                prev_len = len(prev_norm)
+                max_len = max(norm_len, prev_len)
+                if max_len and (min(norm_len, prev_len) / max_len) < 0.85:
+                    continue
+                matcher = SequenceMatcher(None, norm, prev_norm)
+                if matcher.quick_ratio() >= 0.88 and matcher.ratio() >= 0.88:
                     matched_canon = prev_note
                     break
         if matched_canon is not None:

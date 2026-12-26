@@ -147,3 +147,42 @@ def test_curate_vault_dry_run_apply_and_idempotency(tmp_path: Path) -> None:
 
     rerun = curate_vault(service, apply=False)
     assert rerun["counts"]["updated_notes"] == 0
+
+
+def test_curator_retitles_spanish_chat_and_archives_polling_noise() -> None:
+    """Conversational 'Si, ...' titles retitle and polling chatter archives."""
+    sanitizer = Sanitizer()
+    chat_note = VaultNote(
+        metadata=NoteMetadata(
+            type="decision",
+            title="Si, usar tools y herramientas nativas me parece mejor",
+            space_id="work",
+        ),
+        content=(
+            "## Summary\n"
+            "Standardized on native MCP tools instead of custom wrapper scripts.\n"
+        ),
+        path="Vault/work/Decisions/native-tools.md",
+    )
+    clean_title = suggest_clean_title(chat_note)
+    assert clean_title is not None
+    assert "native MCP tools" in clean_title
+
+    polling_note = VaultNote(
+        metadata=NoteMetadata(
+            type="incident",
+            title="Extended polling of background sync task",
+            space_id="work",
+            recommendation_state="quarantined",
+            extraction_status="extracted",
+            evidence_status="confirmed_success",
+            confidence=0.8,
+            labels=["topic:sync", "technology:python"],
+            claims=[_claim(10), _claim(11)],
+        ),
+        content="## Summary\nRepeated manage_task calls waiting for sync.\n",
+        path="Vault/work/Incidents/polling.md",
+    )
+    verdict = score_note_quality(polling_note, sanitizer=sanitizer)
+    assert verdict["recommended_state"] == "superseded"
+    assert verdict["reason"] == "curated_low_signal"

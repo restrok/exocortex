@@ -158,6 +158,17 @@ def test_graph_store_projects_notes_and_runs_search_queries(
     assert "MATCH (claim:Claim), (other:Claim)" not in statements
     assert "WITH claim.claim_key AS claim_key" in statements
     assert "[:LINKS_TO]" in statements
+
+    search_statements = [
+        statement for statement, _ in driver.calls if "queryNodes(" in statement
+    ]
+    assert len(search_statements) == 2
+    for stmt in search_statements:
+        assert ".embedding" not in stmt
+        assert "last_feedback_at" not in stmt
+        assert "COUNT {" in stmt
+        assert "OPTIONAL MATCH" not in stmt
+        assert "collect(" not in stmt
     assert "linked.pattern_key = link_reference" in statements
     assert "[relationship:MENTIONS]" not in statements
 

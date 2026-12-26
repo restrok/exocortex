@@ -120,3 +120,20 @@ Registro incremental de checkpoints, resultados de verificación y bloqueos exte
   - Split `dashboard_debug.py` (273 LOC) with `timings_ms` and skipping redundant Vault scans when Neo4j fulltext returns hits.
   - Upgraded console UI (`dashboard_ui.py` 266 LOC + `dashboard_js.py` 479 LOC): pan/zoom/drag real topic graph with auto-cooling & dark-pill labels, Note Inspector modal (`GET /api/notes/{id}`), latency breakdown pills, Triage text search + clean previews, and Auto-Curate / Prune Orphans buttons.
 - **Offline verification (`make check`):** **226 passed in 4.91s**, 0 ruff/format/mypy/bandit issues.
+
+---
+
+## Loop 7 — Slim Neo4j Projections, Warm Vault Index, Heartbeat & Curator Polish
+
+- **Branch:** `perf/neo4j-slim-projection-and-ops-polish`
+- **Live profiling root cause after PR #17 (`curate --apply` + `reconcile-orphans --apply` + `sync --no-embed`):**
+  - `Vault.get_many()` warm latency dropped from `745–1,141 ms` to **`10.9 ms`**, but cold first search after bulk curation hit `1,965.8 ms`.
+  - Neo4j fulltext (`132–172 ms`) and vector (`123–157 ms`) dominated warm search (`369–386 ms`) because `RETURN node` shipped 50 × 768-dim embeddings over Bolt twice per search, ran two `OPTIONAL MATCH` clauses (Cartesian product), and emitted `AggregationSkippedNull`.
+  - Live profiling confirmed slim map projection + pattern comprehension + `COUNT {}` cut Neo4j query latency to **`18.3 ms` (fulltext)** and **`16.2 ms` (vector)**.
+  - `exocortex-scheduler-1` reported `unhealthy` because Dockerfile `HEALTHCHECK` probes `/healthz`, which `scheduler` does not serve.
+- **Changes implemented:**
+  - `src/exocortex/graph.py`: slim `_SEARCH_NODE_PROJECTION` and `_GRAPH_NODE_FIELDS` (never returning `.embedding` or missing `.last_feedback_at`), pattern comprehension for `sources`, `COUNT {}` for `graph_score` (no Cartesian product or `AggregationSkippedNull`).
+  - `src/exocortex/vault.py` & `src/exocortex/mcp_server.py`: added `Vault.warm_index()` executed in a cancellable background thread during ASGI lifespan startup.
+  - `src/exocortex/dashboard_ops.py`: length prefilter + `SequenceMatcher.quick_ratio()` in `_detect_duplicate_tasks`.
+  - `src/exocortex/curator.py`: expanded conversational Spanish prefixes (`"si, "`, `"no, "`, `"bueno "`, etc.) and background-polling chatter rules (matching title + body).
+  - `src/exocortex/scheduler.py` & `docker-compose.yml`: atomic `.state/scheduler-heartbeat` + Compose `healthcheck` override for `scheduler`.

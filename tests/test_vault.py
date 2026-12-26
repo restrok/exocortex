@@ -222,3 +222,30 @@ def test_vault_cache_hit_and_mtime_invalidation(tmp_path: Path, monkeypatch) -> 
     # Path traversal in _absolute_path is rejected
     with pytest.raises(ValueError, match="Path traversal detected"):
         vault._absolute_path("../../outside.md")
+
+
+def test_vault_warm_index_populates_lookup_map(tmp_path: Path, monkeypatch) -> None:
+    """warm_index indexes existing notes so get_many performs zero full scans."""
+    vault = Vault(tmp_path / "brain" / "Vault")
+    vault.ensure_exists()
+    note = vault.upsert_managed(
+        NoteMetadata(type="task", title="Warm Index Task", space_id="work"),
+        "## Summary\nWarm index check.",
+    )
+    note_id = str(note.metadata.id)
+
+    fresh_vault = Vault(tmp_path / "brain" / "Vault")
+    assert fresh_vault.warm_index() == 1
+
+    scan_count = 0
+    orig_iter = fresh_vault.iter_notes
+
+    def counted_iter(*args, **kwargs):
+        nonlocal scan_count
+        scan_count += 1
+        return orig_iter(*args, **kwargs)
+
+    monkeypatch.setattr(fresh_vault, "iter_notes", counted_iter)
+    found = fresh_vault.get_many([note_id])
+    assert note_id in found
+    assert scan_count == 0
