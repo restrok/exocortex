@@ -377,6 +377,85 @@ class Neo4jStore:
         )
         return _result_from_record(records[0]) if records else None
 
+    def get_project_graph(
+        self,
+        focus_id: str | None = None,
+        allowed_spaces: list[str] | None = None,
+        limit: int = 120,
+    ) -> dict[str, Any]:
+        """Return real project/repository relationships from Neo4j."""
+        bounded_limit = max(1, min(limit, 250))
+        target_types = [
+            "project",
+            "repository",
+            "decision",
+            "incident",
+            "pattern",
+            "workflow",
+        ]
+        statement = (
+            "MATCH (center:Note) "
+            "WHERE center.superseded_by IS NULL "
+            "AND coalesce(center.recommendation_state, 'active') <> 'quarantined' "
+            "AND ($allowed_spaces IS NULL OR center.space_id IN $allowed_spaces) "
+            "AND (($focus_id IS NOT NULL AND center.id = $focus_id) "
+            "OR ($focus_id IS NULL AND center.note_type IN ['project', 'repository'])) "
+            "WITH center LIMIT 25 "
+            "OPTIONAL MATCH (center)-[rel:LINKS_TO]-(neighbor:Note) "
+            "WHERE neighbor.superseded_by IS NULL "
+            "AND coalesce(neighbor.recommendation_state, 'active') <> 'quarantined' "
+            "AND neighbor.note_type IN $target_types "
+            "AND ($allowed_spaces IS NULL OR neighbor.space_id IN $allowed_spaces) "
+            "RETURN center, type(rel) AS rel_type, neighbor "
+            "LIMIT $limit"
+        )
+        rows = self._run_search(
+            statement,
+            focus_id=focus_id,
+            allowed_spaces=allowed_spaces,
+            target_types=target_types,
+            limit=bounded_limit,
+        )
+        nodes: dict[str, dict[str, Any]] = {}
+        edges: dict[tuple[str, str, str], dict[str, Any]] = {}
+        for row in rows:
+            center = dict(row["center"]) if row.get("center") else None
+            if center is not None:
+                cid = str(center["id"])
+                nodes.setdefault(
+                    cid,
+                    {
+                        "id": cid,
+                        "title": str(center.get("title", cid)),
+                        "type": str(center.get("note_type", "project")),
+                        "space_id": str(center.get("space_id", "")),
+                        "state": str(center.get("recommendation_state", "active")),
+                        "confidence": float(center.get("confidence", 0.0)),
+                    },
+                )
+            neighbor = dict(row["neighbor"]) if row.get("neighbor") else None
+            rel_type = str(row.get("rel_type") or "LINKS_TO")
+            if center is not None and neighbor is not None:
+                nid = str(neighbor["id"])
+                nodes.setdefault(
+                    nid,
+                    {
+                        "id": nid,
+                        "title": str(neighbor.get("title", nid)),
+                        "type": str(neighbor.get("note_type", "task")),
+                        "space_id": str(neighbor.get("space_id", "")),
+                        "state": str(neighbor.get("recommendation_state", "active")),
+                        "confidence": float(neighbor.get("confidence", 0.0)),
+                    },
+                )
+                edge_key = (str(center["id"]), nid, rel_type)
+                edges[edge_key] = {
+                    "source": str(center["id"]),
+                    "target": nid,
+                    "relation": rel_type,
+                }
+        return {"nodes": list(nodes.values()), "edges": list(edges.values())}
+
     def _run_search(self, statement: str, **parameters: Any) -> list[dict[str, Any]]:
         """Run a read transaction and return serializable record dictionaries."""
         with self._driver.session() as session:
