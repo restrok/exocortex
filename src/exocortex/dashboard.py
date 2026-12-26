@@ -142,4 +142,6 @@ def render_dashboard_html(
 ) -> str:
     """Generate dark-mode standalone HTML operational console."""
     initial_data = get_dashboard_data(service, include_internal=include_internal)
-    return render_console_html(initial_data)
+    token = getattr(service.settings, "mcp_auth_token", None)
+    auth_enabled = bool(token is not None and token.get_secret_value().strip())
+    return render_console_html(initial_data, auth_enabled=auth_enabled)

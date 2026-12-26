@@ -270,3 +270,70 @@ def test_asset_store_blocks_meta_and_purge_traversal(tmp_path: Path) -> None:
     purged = store.purge_expired(target_category=None)
     assert outside.exists()
     assert json.dumps(purged).find("refused_path_traversal") >= 0
+
+
+def test_dashboard_cookie_login_and_mcp_bearer_only(tmp_path: Path) -> None:
+    """Dashboard supports cookie login while /mcp strictly requires Bearer token."""
+    settings = make_settings(tmp_path / "brain").model_copy(
+        update={"mcp_auth_token": SecretStr("dash-and-mcp-secret")}
+    )
+    server = create_server(settings)
+    app = server.streamable_http_app()
+
+    async def _run() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url="http://testserver",
+            follow_redirects=False,
+        ) as client:
+            # Browser navigation redirects to /login
+            root_html = await client.get("/", headers={"Accept": "text/html"})
+            assert root_html.status_code == 303
+            assert root_html.headers["location"] == "/login"
+
+            login_page = await client.get("/login")
+            assert login_page.status_code == 200
+            assert "Access token" in login_page.text
+
+            # Wrong token fails
+            bad_login = await client.post(
+                "/api/auth/login", json={"token": "wrong-token"}
+            )
+            assert bad_login.status_code == 401
+
+            # Valid token issues HMAC-derived HttpOnly SameSite=lax session cookie
+            ok_login = await client.post(
+                "/api/auth/login", json={"token": "dash-and-mcp-secret"}
+            )
+            assert ok_login.status_code == 200
+            set_cookie = ok_login.headers.get("set-cookie", "")
+            assert "exocortex_session=" in set_cookie
+            assert "HttpOnly" in set_cookie
+            assert "SameSite=lax" in set_cookie
+            assert "dash-and-mcp-secret" not in set_cookie
+
+            # Cookie grants dashboard access + internal details toggle
+            dash_page = await client.get("/", headers={"Accept": "text/html"})
+            assert dash_page.status_code == 200
+            assert "Sign out" in dash_page.text
+
+            dash_api = await client.get("/api/dashboard")
+            assert dash_api.status_code == 200
+            assert dash_api.json()["components"]["vault"]["path"] == "[redacted]"
+
+            dash_admin = await client.get("/api/dashboard?admin=1")
+            assert dash_admin.status_code == 200
+            assert dash_admin.json()["components"]["vault"]["path"] != "[redacted]"
+
+            # Cookie ONLY is rejected on /mcp (Bearer header required)
+            mcp_cookie_only = await client.post("/mcp", json={})
+            assert mcp_cookie_only.status_code == 401
+
+            # Logout clears cookie
+            logout = await client.post("/api/auth/logout")
+            assert logout.status_code == 200
+            after_logout = await client.get("/api/dashboard")
+            assert after_logout.status_code == 401
+
+    asyncio.run(_run())

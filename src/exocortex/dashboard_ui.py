@@ -19,9 +19,123 @@ def _safe_script_json(payload: dict[str, Any]) -> str:
     )
 
 
-def render_console_html(initial_data: dict[str, Any]) -> str:
+def render_login_html() -> str:
+    """Render the zero-CDN dark-mode access-token login page."""
+    return """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Exocortex // Sign In</title>
+  <style>
+    :root {
+      --bg: #09090b; --card: #111114; --border: #27272a;
+      --text: #f4f4f5; --muted: #a1a1aa; --indigo: #6366f1; --rose: #f43f5e;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
+      background: radial-gradient(circle at top, #181827 0%, var(--bg) 55%);
+      color: var(--text); min-height: 100vh; display: flex;
+      align-items: center; justify-content: center; padding: 20px;
+    }
+    .card {
+      width: 100%; max-width: 390px; background: var(--card);
+      border: 1px solid var(--border); border-radius: 16px; padding: 28px;
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+    }
+    .brand { display: flex; align-items: center; gap: 12px; margin-bottom: 20px; }
+    .logo {
+      width: 38px; height: 38px; border-radius: 10px;
+      background: linear-gradient(135deg, var(--indigo), #8b5cf6);
+      display: flex; align-items: center; justify-content: center; font-weight: 800;
+    }
+    .title { font-weight: 700; font-size: 0.98rem; letter-spacing: .04em; }
+    .sub { font-size: 0.76rem; color: var(--muted); }
+    label { display: block; font-size: 0.74rem; color: var(--muted); margin-bottom: 8px; }
+    input {
+      width: 100%; padding: 10px 12px; border-radius: 9px;
+      border: 1px solid var(--border); background: #09090b; color: var(--text);
+      font-size: 0.9rem; outline: none; margin-bottom: 14px;
+    }
+    input:focus { border-color: var(--indigo); }
+    button {
+      width: 100%; padding: 10px 14px; border-radius: 9px; border: 0;
+      background: var(--indigo); color: #fff; font-weight: 600;
+      font-size: 0.88rem; cursor: pointer;
+    }
+    button:hover { opacity: 0.92; }
+    button:disabled { opacity: 0.5; cursor: default; }
+    .error {
+      color: #fda4af; background: rgba(244, 63, 94, 0.12);
+      border: 1px solid rgba(244, 63, 94, 0.35);
+      border-radius: 8px; padding: 8px 10px; font-size: 0.78rem;
+      margin-bottom: 12px; display: none;
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="brand">
+      <div class="logo">EX</div>
+      <div>
+        <div class="title">EXOCORTEX // COGNITIVE LAB</div>
+        <div class="sub">Operational Console Sign In</div>
+      </div>
+    </div>
+    <div id="err" class="error"></div>
+    <form id="login-form">
+      <label for="token">Access token</label>
+      <input id="token" type="password" autocomplete="current-password" placeholder="Enter access token" required autofocus />
+      <button id="submit-btn" type="submit">Sign in</button>
+    </form>
+  </div>
+  <script>
+    const form = document.getElementById('login-form');
+    const err = document.getElementById('err');
+    const btn = document.getElementById('submit-btn');
+    form.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      err.style.display = 'none';
+      btn.disabled = true;
+      try {
+        const token = document.getElementById('token').value.trim();
+        const res = await fetch('/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token }),
+        });
+        if (res.ok) {
+          window.location.href = '/';
+          return;
+        }
+        err.textContent = res.status === 401 ? 'Invalid token. Please try again.' : 'Login failed.';
+        err.style.display = 'block';
+      } catch (_e) {
+        err.textContent = 'Connection error. Please try again.';
+        err.style.display = 'block';
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>
+"""
+
+
+def render_console_html(
+    initial_data: dict[str, Any],
+    *,
+    auth_enabled: bool = False,
+) -> str:
     """Render the zero-CDN, XSS-safe Exocortex operational console."""
     initial_json = _safe_script_json(initial_data)
+    sign_out_btn = (
+        '<button class="btn" onclick="signOut()">Sign out</button>'
+        if auth_enabled
+        else ""
+    )
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -149,6 +263,7 @@ def render_console_html(initial_data: dict[str, Any]) -> str:
           <input id="admin-toggle" type="checkbox" onchange="toggleAdmin()" /> Admin details
         </label>
         <button class="btn" onclick="refreshOverview()">Refresh</button>
+        {sign_out_btn}
         <span id="last-sync" class="mono"></span>
       </div>
     </header>
