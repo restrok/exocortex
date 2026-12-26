@@ -128,7 +128,7 @@ class _FakeService:
         return []
 
     def export(self, output_dir: Path | None = None) -> Path:
-        result = (output_dir or Path(".")) / "export.tar.gz"
+        result = (output_dir or Path()) / "export.tar.gz"
         result.parent.mkdir(parents=True, exist_ok=True)
         result.touch()
         return result

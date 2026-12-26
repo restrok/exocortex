@@ -47,7 +47,7 @@ class _MetricInstruments:
 
 def configure_telemetry(settings: Settings) -> None:
     """Configure OTLP exporters once when telemetry is explicitly enabled."""
-    global _TELEMETRY_CONFIGURED
+    global _TELEMETRY_CONFIGURED, _INSTRUMENTS
     if _TELEMETRY_CONFIGURED or not settings.otel_enabled:
         return
 
@@ -80,6 +80,7 @@ def configure_telemetry(settings: Settings) -> None:
     metrics.set_meter_provider(
         MeterProvider(resource=resource, metric_readers=[metric_reader])
     )
+    _INSTRUMENTS = None
     _TELEMETRY_CONFIGURED = True
     _LOGGER.info(
         "OpenTelemetry enabled service=%s endpoint=%s",
@@ -98,6 +99,23 @@ def flush_telemetry() -> None:
     meter_provider = metrics.get_meter_provider()
     if isinstance(meter_provider, MeterProvider):
         meter_provider.force_flush()
+
+
+def shutdown_telemetry() -> None:
+    """Flush and shut down configured OpenTelemetry providers cleanly."""
+    global _TELEMETRY_CONFIGURED, _INSTRUMENTS
+    if not _TELEMETRY_CONFIGURED:
+        return
+    tracer_provider = trace.get_tracer_provider()
+    if isinstance(tracer_provider, TracerProvider):
+        tracer_provider.force_flush()
+        tracer_provider.shutdown()
+    meter_provider = metrics.get_meter_provider()
+    if isinstance(meter_provider, MeterProvider):
+        meter_provider.force_flush()
+        meter_provider.shutdown()
+    _INSTRUMENTS = None
+    _TELEMETRY_CONFIGURED = False
 
 
 @contextmanager

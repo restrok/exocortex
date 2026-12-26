@@ -9,9 +9,10 @@ import re
 import signal
 import threading
 import time
+from collections.abc import Iterator
 from contextlib import contextmanager
 from types import FrameType
-from typing import Any
+from typing import Any, cast
 from urllib.parse import urlsplit
 
 import httpx
@@ -95,7 +96,7 @@ class GatewayClient:
             _breaker=self._llm_breaker,
         )
         response.raise_for_status()
-        return response.json()
+        return cast(dict[str, Any], response.json())
 
     @traced("exocortex.gateway.embedding_health")
     def embedding_health(self) -> dict[str, Any]:
@@ -126,7 +127,7 @@ class GatewayClient:
                 _breaker=self._embedding_breaker,
             )
         response.raise_for_status()
-        return response.json()
+        return cast(dict[str, Any], response.json())
 
     @traced("exocortex.gateway.extract")
     def extract(self, source_text: str) -> ExtractedKnowledge:
@@ -808,7 +809,7 @@ class GatewayClient:
 
 
 @contextmanager
-def _wall_clock_timeout(seconds: float | None):
+def _wall_clock_timeout(seconds: float | None) -> Iterator[None]:
     """Interrupt a main-thread request when its wall-clock budget expires."""
     alarm_signal = getattr(signal, "SIGALRM", None)
     setitimer = getattr(signal, "setitimer", None)
@@ -878,8 +879,7 @@ def _clean_json(content: str) -> str:
             json.loads(candidate, strict=False)
             return candidate
         except json.JSONDecodeError:
-            fixed = re.sub(r",\s*([}\]])", r"\1", candidate)
-            return fixed
+            return re.sub(r",\s*([}\]])", r"\1", candidate)
 
 
 class _BatchContractError(ValueError):

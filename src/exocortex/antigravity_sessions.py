@@ -412,11 +412,11 @@ def _path_mtime_date(path: Path) -> date:
 def _cosine_similarity(vec_a: list[float], vec_b: list[float]) -> float:
     """Compute cosine similarity between two float vectors."""
     dot = sum(a * b for a, b in zip(vec_a, vec_b, strict=False))
-    norm_a = sum(a * a for a in vec_a) ** 0.5
-    norm_b = sum(b * b for b in vec_b) ** 0.5
+    norm_a = float(sum(a * a for a in vec_a) ** 0.5)
+    norm_b = float(sum(b * b for b in vec_b) ** 0.5)
     if norm_a == 0.0 or norm_b == 0.0:
         return 0.0
-    return dot / (norm_a * norm_b)
+    return float(dot / (norm_a * norm_b))
 
 
 def _segment_turns(
