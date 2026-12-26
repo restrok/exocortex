@@ -53,13 +53,15 @@ class Neo4jStore:
     """Project canonical notes into Neo4j and run graph-aware retrieval."""
 
     def __init__(self, settings: Settings) -> None:
-        """Create a Neo4j driver from the configured connection values."""
+        """Create a Neo4j driver with explicit connection timeouts."""
         self._driver = GraphDatabase.driver(
             settings.neo4j_uri,
             auth=(
                 settings.neo4j_username,
                 settings.neo4j_password.get_secret_value(),
             ),
+            connection_timeout=5.0,
+            connection_acquisition_timeout=10.0,
         )
 
     def __enter__(self) -> Neo4jStore:
@@ -139,16 +141,24 @@ class Neo4jStore:
         self,
         notes: list[tuple[VaultNote, list[float] | None]],
     ) -> None:
-        """Upsert notes and relationships using bounded UNWIND operations."""
+        """Upsert notes and relationships atomically using UNWIND operations."""
         if not notes:
             return
         rows = [_note_row(note, embedding) for note, embedding in notes]
-        with self._driver.session() as session:
+        claim_keys = sorted(
+            {
+                claim_data["properties"]["claim_key"]
+                for row in rows
+                for claim_data in row["claims"]
+            }
+        )
+
+        def _work(tx: Any) -> None:
             for note_type, label in _LABELS.items():
                 typed_rows = [row for row in rows if row["note_type"] == note_type]
                 if not typed_rows:
                     continue
-                session.run(
+                tx.run(
                     "UNWIND $notes AS row "
                     "MERGE (note:Note {id: row.id}) "
                     "REMOVE note:Project:Task:Decision:Pattern:Incident:Command:"
@@ -157,7 +167,7 @@ class Neo4jStore:
                     "SET note += row.properties",
                     notes=typed_rows,
                 ).consume()
-            session.run(
+            tx.run(
                 "UNWIND $notes AS row "
                 "MATCH (note:Note {id: row.id}) "
                 "OPTIONAL MATCH (note)-[relationship]->() "
@@ -172,7 +182,7 @@ class Neo4jStore:
                     "TAGGED_WITH",
                 ],
             ).consume()
-            session.run(
+            tx.run(
                 "UNWIND $notes AS row "
                 "MATCH (note:Note {id: row.id}) "
                 "UNWIND row.labels AS label_id "
@@ -180,7 +190,7 @@ class Neo4jStore:
                 "MERGE (note)-[:TAGGED_WITH]->(label)",
                 notes=rows,
             ).consume()
-            session.run(
+            tx.run(
                 "UNWIND $notes AS row "
                 "MATCH (note:Note {id: row.id}) "
                 "UNWIND row.sources AS source "
@@ -195,7 +205,7 @@ class Neo4jStore:
                 "MERGE (note)-[:DERIVED_FROM]->(source_node)",
                 notes=rows,
             ).consume()
-            session.run(
+            tx.run(
                 "UNWIND $notes AS row "
                 "MATCH (note:Note {id: row.id}) "
                 "UNWIND row.links AS link_reference "
@@ -212,7 +222,7 @@ class Neo4jStore:
                 "MERGE (note)-[:LINKS_TO]->(linked)",
                 notes=rows,
             ).consume()
-            session.run(
+            tx.run(
                 "UNWIND $notes AS row "
                 "MATCH (note:Note {id: row.id}) "
                 "UNWIND row.claims AS claim_data "
@@ -221,7 +231,7 @@ class Neo4jStore:
                 "MERGE (note)-[:ASSERTS]->(claim)",
                 notes=rows,
             ).consume()
-            session.run(
+            tx.run(
                 "UNWIND $notes AS row "
                 "UNWIND row.claims AS claim_data "
                 "MATCH (claim:Claim {id: claim_data.id}) "
@@ -236,14 +246,7 @@ class Neo4jStore:
                 "MERGE (claim)-[:SUPPORTED_BY]->(source)",
                 notes=rows,
             ).consume()
-            claim_keys = sorted(
-                {
-                    claim_data["properties"]["claim_key"]
-                    for row in rows
-                    for claim_data in row["claims"]
-                }
-            )
-            session.run(
+            tx.run(
                 "MATCH (claim:Claim)-[relationship]-() "
                 "WHERE claim.claim_key IN $claim_keys "
                 "AND type(relationship) = 'CONTRADICTS' "
@@ -251,7 +254,7 @@ class Neo4jStore:
                 "DELETE relationship",
                 claim_keys=claim_keys,
             ).consume()
-            session.run(
+            tx.run(
                 "MATCH (claim:Claim) "
                 "WHERE claim.claim_key IN $claim_keys "
                 "WITH claim.claim_key AS claim_key, collect(claim) AS claims "
@@ -262,7 +265,7 @@ class Neo4jStore:
                 "MERGE (claim)-[:CONTRADICTS]->(other)",
                 claim_keys=claim_keys,
             ).consume()
-            session.run(
+            tx.run(
                 "UNWIND $notes AS row "
                 "MATCH (workflow:Note {id: row.id}) "
                 "UNWIND row.workflow_step_claim_ids AS claim_id "
@@ -270,6 +273,27 @@ class Neo4jStore:
                 "MERGE (claim)-[:JUSTIFIES_STEP]->(workflow)",
                 notes=rows,
             ).consume()
+
+        with self._driver.session() as session:
+            if hasattr(session, "execute_write"):
+                session.execute_write(_work)
+            else:
+                _work(session)
+
+    def delete_note(self, note_id: str) -> None:
+        """Delete one projected note and its incident relationships."""
+
+        def _work(tx: Any) -> None:
+            tx.run(
+                "MATCH (note:Note {id: $note_id}) DETACH DELETE note",
+                note_id=note_id,
+            ).consume()
+
+        with self._driver.session() as session:
+            if hasattr(session, "execute_write"):
+                session.execute_write(_work)
+            else:
+                _work(session)
 
     def rebuild(self, notes: Iterable[VaultNote]) -> None:
         """Replace the graph projection from canonical notes."""
@@ -299,8 +323,9 @@ class Neo4jStore:
             (
                 "CALL db.index.fulltext.queryNodes('note_search_v2', $search_query) "
                 "YIELD node, score "
-                "WHERE node.superseded_by IS NULL AND "
-                "($allowed_spaces IS NULL OR node.space_id IN $allowed_spaces) "
+                "WHERE node.superseded_by IS NULL "
+                "AND coalesce(node.recommendation_state, 'active') <> 'quarantined' "
+                "AND ($allowed_spaces IS NULL OR node.space_id IN $allowed_spaces) "
                 "OPTIONAL MATCH (node)-[:DERIVED_FROM]->(source:Source) "
                 "OPTIONAL MATCH (node)-[:LINKS_TO|TAGGED_WITH]->(related) "
                 "RETURN node, score, collect(DISTINCT source) AS sources, "
@@ -327,8 +352,9 @@ class Neo4jStore:
             (
                 "CALL db.index.vector.queryNodes('note_embedding', $limit, $embedding) "
                 "YIELD node, score "
-                "WHERE node.superseded_by IS NULL AND "
-                "($allowed_spaces IS NULL OR node.space_id IN $allowed_spaces) "
+                "WHERE node.superseded_by IS NULL "
+                "AND coalesce(node.recommendation_state, 'active') <> 'quarantined' "
+                "AND ($allowed_spaces IS NULL OR node.space_id IN $allowed_spaces) "
                 "OPTIONAL MATCH (node)-[:DERIVED_FROM]->(source:Source) "
                 "OPTIONAL MATCH (node)-[:LINKS_TO|TAGGED_WITH]->(related) "
                 "RETURN node, score, collect(DISTINCT source) AS sources, "

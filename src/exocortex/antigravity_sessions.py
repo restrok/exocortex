@@ -451,6 +451,7 @@ def _segment_turns(
         except Exception:
             turn_embeddings = {}
 
+    last_embedded_idx: int | None = None
     for turn_idx, turn in enumerate(turns):
         turn_chars = len(turn.text)
         should_cut = False
@@ -460,10 +461,10 @@ def _segment_turns(
             if turn.role == "user" and turn.is_intent_shift:
                 should_cut = True
 
-            # 2. Semantic drift valley
-            elif turn_idx in turn_embeddings and (turn_idx - 1) in turn_embeddings:
+            # 2. Semantic drift valley (compare against last embedded turn)
+            elif turn_idx in turn_embeddings and last_embedded_idx is not None:
                 sim = _cosine_similarity(
-                    turn_embeddings[turn_idx - 1],
+                    turn_embeddings[last_embedded_idx],
                     turn_embeddings[turn_idx],
                 )
                 if sim < 0.60 and current_chars >= _TARGET_WINDOW_CHARS:
@@ -491,6 +492,8 @@ def _segment_turns(
 
         current_segment.append(turn)
         current_chars += turn_chars
+        if turn_idx in turn_embeddings:
+            last_embedded_idx = turn_idx
 
     if current_segment:
         segments.append(current_segment)
@@ -506,10 +509,15 @@ def _segment_messages(
 
 
 def _render_segment(segment: list[AntigravityTurn]) -> str:
-    """Format an experience segment as readable Markdown dialog."""
+    """Format an experience segment as readable Markdown dialog with event markers."""
     lines: list[str] = []
     for turn in segment:
-        lines.append(f"### {turn.role.capitalize()}\n{turn.text}\n")
+        event_tag = (
+            f"event={turn.event_start}"
+            if turn.event_start == turn.event_end
+            else f"event={turn.event_start}-{turn.event_end}"
+        )
+        lines.append(f"### {turn.role.capitalize()} ({event_tag})\n{turn.text}\n")
     return "\n".join(lines).strip()
 
 

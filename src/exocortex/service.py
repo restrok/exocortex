@@ -64,6 +64,7 @@ from exocortex.models import (
     VaultNote,
     WorkflowProposal,
 )
+from exocortex.resilience import atomic_write_text
 from exocortex.sanitize import Sanitizer
 from exocortex.telemetry import (
     configure_telemetry,
@@ -86,6 +87,7 @@ class HealthReport:
     gateway: str
     neo4j: str
     detail: dict[str, str]
+    embedding_gateway: str = "ok"
 
 
 @dataclass(frozen=True)
@@ -117,6 +119,11 @@ class BrainService:
         self.labels = LabelRegistry(settings.state_dir / "taxonomy.json")
         self._last_ingest_summary: dict[str, Any] = {}
 
+    def close(self) -> None:
+        """Close owned network clients cleanly on shutdown."""
+        if hasattr(self.gateway, "close"):
+            self.gateway.close()
+
     def initialize(self) -> None:
         """Create durable directories and Neo4j schema."""
         self.vault.ensure_exists()
@@ -139,6 +146,16 @@ class BrainService:
             gateway_status = "unavailable"
             detail["gateway"] = _safe_error(error)
 
+        if hasattr(self.gateway, "embedding_health"):
+            try:
+                self.gateway.embedding_health()
+                embedding_status = "ok"
+            except Exception as error:  # pylint: disable=broad-except
+                embedding_status = "unavailable"
+                detail["embedding_gateway"] = _safe_error(error)
+        else:
+            embedding_status = gateway_status
+
         try:
             store = self._graph_store()
             try:
@@ -155,6 +172,7 @@ class BrainService:
             gateway=gateway_status,
             neo4j=neo4j_status,
             detail=detail,
+            embedding_gateway=embedding_status,
         )
 
     @traced("exocortex.extraction_canary")
@@ -1032,25 +1050,10 @@ class BrainService:
                     ]
                     embeddings: list[list[float] | None]
                     if embed:
-                        try:
-                            embeddings = list(
-                                self.gateway.embed_batch(
-                                    [
-                                        _embedding_document(note)
-                                        for note in embedding_notes
-                                    ]
-                                )
-                            )
-                        except Exception as error:  # pylint: disable=broad-except
-                            _LOGGER.warning(
-                                "Sync embedding batch degraded notes=%d error=%s",
-                                len(embedding_notes),
-                                error.__class__.__name__,
-                            )
-                            embeddings = [None] * len(embedding_notes)
-                            embedding_pending.update(
-                                str(note.metadata.id) for note in embedding_notes
-                            )
+                        embeddings, failed_ids = self._embed_notes_with_bisection(
+                            embedding_notes
+                        )
+                        embedding_pending.update(failed_ids)
                     else:
                         embeddings = [None] * len(embedding_notes)
                     for note, embedding in zip(
@@ -1634,6 +1637,7 @@ class BrainService:
                 if note.metadata.type == "workflow":
                     self._annotate_workflow_result(result, note)
             refreshed.append(result)
+        refreshed.sort(key=lambda result: result.score, reverse=True)
         span.set_attribute("brain.search.incomplete_count", incomplete_count)
         if not refreshed or refreshed[0].score < 0.45:
             return [], degraded
@@ -1778,7 +1782,10 @@ class BrainService:
             return []
         results: list[SearchResult] = []
         for note in self.vault.iter_notes(space_ids=allowed_spaces, space_id=space_id):
-            if note.metadata.superseded_by:
+            if (
+                note.metadata.superseded_by
+                or note.metadata.recommendation_state == "quarantined"
+            ):
                 continue
             note_labels = set(_effective_labels(note))
             matches = (
@@ -2275,15 +2282,37 @@ class BrainService:
             return {}
         return payload if isinstance(payload, dict) else {}
 
+    def _embed_notes_with_bisection(
+        self,
+        notes: list[VaultNote],
+    ) -> tuple[list[list[float] | None], set[str]]:
+        """Embed notes in batch, bisecting on failure to isolate bad items."""
+        if not notes:
+            return [], set()
+        docs = [_embedding_document(note) for note in notes]
+        try:
+            return list(self.gateway.embed_batch(docs)), set()
+        except Exception as error:  # pylint: disable=broad-except
+            if len(notes) == 1:
+                _LOGGER.warning(
+                    "Sync embedding item degraded note_id=%s error=%s",
+                    notes[0].metadata.id,
+                    error.__class__.__name__,
+                )
+                return [None], {str(notes[0].metadata.id)}
+            mid = len(notes) // 2
+            left_emb, left_fail = self._embed_notes_with_bisection(notes[:mid])
+            right_emb, right_fail = self._embed_notes_with_bisection(notes[mid:])
+            return [*left_emb, *right_emb], left_fail | right_fail
+
     def _save_index_state(self, state: dict[str, str]) -> None:
         """Persist note fingerprints only after a successful synchronization."""
         path = self.settings.state_dir / "index-state.json"
-        temporary_path = path.with_suffix(".json.tmp")
-        temporary_path.write_text(
+        atomic_write_text(
+            path,
             json.dumps(state, sort_keys=True, indent=2) + "\n",
             encoding="utf-8",
         )
-        temporary_path.replace(path)
 
     def _load_reflection_state(self) -> dict[str, str]:
         """Load non-sensitive note fingerprints processed by reflection."""
@@ -2299,12 +2328,11 @@ class BrainService:
     def _save_reflection_state(self, state: dict[str, str]) -> None:
         """Persist reflection fingerprints only after successful consolidation."""
         path = self.settings.state_dir / "reflection-state.json"
-        temporary_path = path.with_suffix(".json.tmp")
-        temporary_path.write_text(
+        atomic_write_text(
+            path,
             json.dumps(state, sort_keys=True, indent=2) + "\n",
             encoding="utf-8",
         )
-        temporary_path.replace(path)
 
     def _load_antigravity_ingest_checkpoint(self, root: Path) -> dict[str, Any]:
         """Load non-sensitive Antigravity ingestion progress."""
@@ -2337,12 +2365,11 @@ class BrainService:
         path = self.settings.state_dir / f"antigravity-ingest-checkpoint-{root_id}.json"
         path.parent.mkdir(parents=True, exist_ok=True)
         checkpoint["last_run"] = dict(summary)
-        temporary_path = path.with_suffix(".tmp")
-        temporary_path.write_text(
+        atomic_write_text(
+            path,
             json.dumps(checkpoint, sort_keys=True, indent=2) + "\n",
             encoding="utf-8",
         )
-        temporary_path.replace(path)
 
     def _antigravity_ingest_checkpoint_path(self, root: Path) -> Path:
         """Return the checkpoint path for Antigravity transcripts root."""
@@ -2386,13 +2413,11 @@ class BrainService:
         default_root_id = _sessions_root_id(self.settings.codex_sessions_dir)
         if root_id and root_id != default_root_id:
             path = self.settings.state_dir / f"codex-ingest-checkpoint-{root_id}.json"
-        self.settings.state_dir.mkdir(parents=True, exist_ok=True)
-        temporary_path = path.with_suffix(".json.tmp")
-        temporary_path.write_text(
+        atomic_write_text(
+            path,
             json.dumps(checkpoint, sort_keys=True, indent=2) + "\n",
             encoding="utf-8",
         )
-        temporary_path.replace(path)
 
     def _codex_ingest_checkpoint_path(self, root: Path) -> Path:
         """Return the checkpoint path isolated to one mounted sessions root."""
@@ -2646,7 +2671,10 @@ class BrainService:
             return []
         candidates: list[SearchResult] = []
         for note in self.vault.iter_notes(space_ids=allowed_spaces, space_id=space_id):
-            if note.metadata.superseded_by:
+            if (
+                note.metadata.superseded_by
+                or note.metadata.recommendation_state == "quarantined"
+            ):
                 continue
             title = note.metadata.title.lower()
             content = note.content.lower()
@@ -3475,9 +3503,8 @@ def _fuse_results(
     semantic_max = max((result.score for result in semantic), default=0.0) or 1.0
     lexical_ranks = {result.note_id: index for index, result in enumerate(lexical, 1)}
     semantic_ranks = {result.note_id: index for index, result in enumerate(semantic, 1)}
-    lexical_ids = set(lexical_ranks)
-    semantic_ids = set(semantic_ranks)
-    for result in [*lexical, *semantic]:
+
+    def _ensure_entry(result: SearchResult) -> SearchResult:
         if result.note_id not in by_id:
             current = result.model_copy(deep=True)
             current.score = 0.0
@@ -3485,21 +3512,26 @@ def _fuse_results(
             current.semantic_score = 0.0
             by_id[result.note_id] = current
         current = by_id[result.note_id]
-        current.lexical_score = max(
-            current.lexical_score,
-            result.score / lexical_max if result.note_id in lexical_ids else 0.0,
+        current.labels_score = max(
+            current.labels_score, _label_overlap(result.labels, labels)
         )
-        current.semantic_score = max(
-            current.semantic_score,
-            result.score / semantic_max if result.note_id in semantic_ids else 0.0,
-        )
-        current.labels_score = _label_overlap(result.labels, labels)
         current.graph_score = max(
             current.graph_score,
             min(result.graph_score / 10.0, 1.0),
         )
         current.quality_penalty = _quality_factor(current.recommendation_state)
         current.confidence = max(current.confidence, result.confidence)
+        return current
+
+    for result in lexical:
+        current = _ensure_entry(result)
+        current.lexical_score = max(current.lexical_score, result.score / lexical_max)
+
+    for result in semantic:
+        current = _ensure_entry(result)
+        current.semantic_score = max(
+            current.semantic_score, result.score / semantic_max
+        )
 
     raw_rrf: dict[str, float] = {}
     for note_id in by_id:
@@ -3547,8 +3579,11 @@ def _quality_factor(state: str) -> float:
     }.get(state, 0.55)
 
 
+_MAX_EMBEDDING_DOC_CHARS = 6000
+
+
 def _embedding_document(note: VaultNote) -> str:
-    """Build the sanitized search document used for semantic indexing."""
+    """Build a bounded, sanitized search document for semantic indexing."""
     claims = "\n".join(claim.text for claim in note.metadata.claims)
     actions = "\n".join(
         " ".join(
@@ -3568,7 +3603,7 @@ def _embedding_document(note: VaultNote) -> str:
         for field, value in note.metadata.scope.model_dump().items()
         if field != "confidence" and value
     )
-    return "\n".join(
+    doc = "\n".join(
         [
             note.metadata.title,
             note.metadata.knowledge_level,
@@ -3579,6 +3614,7 @@ def _embedding_document(note: VaultNote) -> str:
             actions,
         ]
     ).strip()
+    return doc[:_MAX_EMBEDDING_DOC_CHARS]
 
 
 def _reflection_cards(notes: list[VaultNote]) -> str:
@@ -4194,8 +4230,12 @@ def _pattern_title(pattern_key: str) -> str:
 
 
 def _is_queryable_note(note: VaultNote) -> bool:
-    """Return whether a canonical note has usable, current knowledge."""
-    return not note.metadata.superseded_by and bool(note.content.strip())
+    """Return whether a canonical note is current, non-empty, and unquarantined."""
+    return (
+        not note.metadata.superseded_by
+        and note.metadata.recommendation_state != "quarantined"
+        and bool(note.content.strip())
+    )
 
 
 def _dated_source_refs(

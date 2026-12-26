@@ -11,6 +11,7 @@ from typing import Any
 import frontmatter
 
 from exocortex.models import NoteMetadata, VaultNote
+from exocortex.resilience import atomic_write_text
 
 _MANAGED_START = "<!-- codex-brain:managed:start -->"
 _MANAGED_END = "<!-- codex-brain:managed:end -->"
@@ -230,17 +231,26 @@ class Vault:
         self._id_to_path[str(metadata.id)] = path
         return note.model_copy(deep=True)
 
+    def delete(self, note_id: str) -> bool:
+        """Delete one canonical note inside Vault and evict cache entries."""
+        note = self.get(note_id)
+        if note is None:
+            return False
+        resolved_path = self._absolute_path(note.path)
+        if resolved_path.exists():
+            resolved_path.unlink()
+        self._path_cache.pop(resolved_path, None)
+        self._id_to_path.pop(str(note.metadata.id), None)
+        return True
+
     def _write(self, path: Path, metadata: NoteMetadata, content: str) -> None:
-        """Serialize note metadata and content atomically enough for local writes."""
+        """Serialize note metadata and content atomically using a unique temp file."""
         vault_root = self._root.resolve()
         resolved_path = path.resolve()
         if not resolved_path.is_relative_to(vault_root):
             raise ValueError(f"Path traversal detected: {path}")
-        resolved_path.parent.mkdir(parents=True, exist_ok=True)
         post = frontmatter.Post(content, **metadata.model_dump(mode="json"))
-        temporary_path = resolved_path.with_suffix(".md.tmp")
-        temporary_path.write_text(frontmatter.dumps(post), encoding="utf-8")
-        temporary_path.replace(resolved_path)
+        atomic_write_text(resolved_path, frontmatter.dumps(post), encoding="utf-8")
         try:
             stat = resolved_path.stat()
             cached_note = VaultNote(
