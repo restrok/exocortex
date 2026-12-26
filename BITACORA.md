@@ -1,0 +1,35 @@
+# BITACORA — Exocortex Assessment & Next-Gen Upgrade
+
+Registro incremental de checkpoints, resultados de verificación y bloqueos externos para recuperación ante cuotas/interrupciones.
+
+---
+
+## Checkpoint 0 — Phase 0 Read-Only Audit & Baseline
+
+- **Date:** 2026-12-25
+- **Branch:** `feat/exocortex-nextgen-hardening-and-console` (branched from `main` @ `652e833`)
+- **Audit Report:** [docs/assessments/2026-12-25-exocortex-audit.md](docs/assessments/2026-12-25-exocortex-audit.md)
+- **Agents Completed (5/5):** Archaeology & Contract, Security & Privacy, Retrieval & Memory Quality, Reliability/DX/Packaging, Critic/Adversarial Judge.
+- **Baseline Verification (`make check`):**
+  - `ruff check src tests`: All checks passed
+  - `ruff format --check src tests`: 47 files already formatted
+  - `mypy src`: Success: no issues found in 23 source files
+  - `bandit -r src -c pyproject.toml`: No issues identified (13,765 LOC scanned)
+  - `pytest`: **180 passed in 3.51s**
+  - Coverage (`pytest --cov=exocortex`): **85%** (5,914 statements, 893 missed)
+- **External Dependencies Status:**
+  - Neo4j 5.x live instance: **not reached / offline audit mode** (all contract/unit tests use offline fakes).
+  - Ollama (`192.168.89.32:11434`, `nomic-embed-text`): **not reached / offline audit mode**.
+
+---
+
+## Loop Progress Tracker
+
+- [x] **Phase 0** — Read-only assessment, scorecard, matrix, legacy debt inventory, and plan
+- [ ] **Loop 1** — Guardrails & Schema Lock
+- [ ] **Loop 2** — Hardening & Security
+- [ ] **Loop 3** — Memory Engine & Resilience
+- [ ] **Loop 4** — MCP & CLI Professionalism
+- [ ] **Loop 5** — Quality Gates & Observability
+- [ ] **Loop 6** — Dashboard Operational Console
+- [ ] **Final** — ADRs, full verification & sign-off
