@@ -10,6 +10,8 @@ from typing import Any
 
 import yaml
 
+from exocortex.resilience import atomic_write_text
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_SPACES_CONFIG: dict[str, Any] = {
@@ -98,13 +100,11 @@ def load_spaces_config(
     # Initialize default config file if it does not exist
     defaults = copy.deepcopy(DEFAULT_SPACES_CONFIG)
     try:
-        target_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_target = target_path.with_suffix(".yaml.tmp")
-        tmp_target.write_text(
+        atomic_write_text(
+            target_path,
             yaml.safe_dump(defaults, sort_keys=False),
             encoding="utf-8",
         )
-        tmp_target.replace(target_path)
         mtime = target_path.stat().st_mtime
         _CONFIG_CACHE[str_path] = (mtime, copy.deepcopy(defaults))
     except Exception as e:
@@ -257,11 +257,12 @@ def create_space(
             if normalized_name not in s_list:
                 s_list.append(normalized_name)
 
-    # Persist updated configuration
-    target_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = target_path.with_suffix(".tmp")
-    tmp_path.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
-    tmp_path.replace(target_path)
+    # Persist updated configuration atomically
+    atomic_write_text(
+        target_path,
+        yaml.safe_dump(config, sort_keys=False),
+        encoding="utf-8",
+    )
 
     # Invalidate memory cache
     _CONFIG_CACHE[str(target_path.resolve())] = (target_path.stat().st_mtime, config)
