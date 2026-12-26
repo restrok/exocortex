@@ -23,6 +23,15 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from exocortex.config import Settings
 from exocortex.dashboard import get_dashboard_data, render_dashboard_html
+from exocortex.dashboard_ops import (
+    archive_note,
+    debug_hybrid_search,
+    delete_note,
+    edit_note_tags,
+    get_knowledge_graph,
+    get_triage_queue,
+    promote_note,
+)
 from exocortex.logging_config import (
     get_request_id,
     reset_request_id,
@@ -336,13 +345,198 @@ def create_server(settings: Settings | None = None) -> FastMCP:
         html = await asyncio.to_thread(render_dashboard_html, service)
         return HTMLResponse(html, headers=_SECURITY_HEADERS)
 
+    def _allow_internal_details(request: Request) -> bool:
+        if request.query_params.get("admin") != "1":
+            return False
+        expected = _configured_auth_token(settings)
+        if expected:
+            return _is_token_valid(request.headers.get("authorization", ""), expected)
+        client_host = request.client.host if request.client else ""
+        return client_host in {"127.0.0.1", "::1", "testclient"}
+
     @mcp.custom_route("/api/dashboard", methods=["GET"])
     async def api_dashboard(request: Request) -> JSONResponse:
         """Return real-time metrics and recent activity for the dashboard."""
         auth_error = _check_request_auth(request, settings)
         if auth_error is not None:
             return auth_error
-        data = await asyncio.to_thread(get_dashboard_data, service)
+        include_internal = _allow_internal_details(request)
+        if include_internal:
+            data = await asyncio.to_thread(
+                get_dashboard_data,
+                service,
+                include_internal=True,
+            )
+        else:
+            data = await asyncio.to_thread(get_dashboard_data, service)
+        return JSONResponse(data, headers=_SECURITY_HEADERS)
+
+    @mcp.custom_route("/api/triage", methods=["GET"])
+    async def api_triage(request: Request) -> JSONResponse:
+        """Return filterable triage queue for lifecycle management."""
+        auth_error = _check_request_auth(request, settings)
+        if auth_error is not None:
+            return auth_error
+        state = request.query_params.get("state") or None
+        try:
+            limit = int(request.query_params.get("limit", "100"))
+            offset = int(request.query_params.get("offset", "0"))
+        except ValueError:
+            return JSONResponse(
+                {"error": "limit and offset must be integers"},
+                status_code=400,
+                headers=_SECURITY_HEADERS,
+            )
+        data = await asyncio.to_thread(
+            get_triage_queue,
+            service,
+            state=state,
+            limit=limit,
+            offset=offset,
+        )
+        return JSONResponse(data, headers=_SECURITY_HEADERS)
+
+    @mcp.custom_route("/api/notes/{note_id}/promote", methods=["POST"])
+    async def api_note_promote(request: Request) -> JSONResponse:
+        """Promote a quarantined/penalized note to active state."""
+        auth_error = _check_request_auth(request, settings)
+        if auth_error is not None:
+            return auth_error
+        note_id = request.path_params["note_id"]
+        result = await asyncio.to_thread(promote_note, service, note_id)
+        if result is None:
+            return JSONResponse(
+                {"error": "Not found"},
+                status_code=404,
+                headers=_SECURITY_HEADERS,
+            )
+        return JSONResponse(result, headers=_SECURITY_HEADERS)
+
+    @mcp.custom_route("/api/notes/{note_id}/archive", methods=["POST"])
+    async def api_note_archive(request: Request) -> JSONResponse:
+        """Archive a note as superseded."""
+        auth_error = _check_request_auth(request, settings)
+        if auth_error is not None:
+            return auth_error
+        note_id = request.path_params["note_id"]
+        reason = "archived-via-console"
+        with contextlib.suppress(Exception):
+            body = await request.json()
+            if isinstance(body, dict) and isinstance(body.get("reason"), str):
+                reason = body["reason"]
+        result = await asyncio.to_thread(archive_note, service, note_id, reason)
+        if result is None:
+            return JSONResponse(
+                {"error": "Not found"},
+                status_code=404,
+                headers=_SECURITY_HEADERS,
+            )
+        return JSONResponse(result, headers=_SECURITY_HEADERS)
+
+    @mcp.custom_route("/api/notes/{note_id}", methods=["DELETE"])
+    async def api_note_delete(request: Request) -> JSONResponse:
+        """Delete a note from Vault and Neo4j projection."""
+        auth_error = _check_request_auth(request, settings)
+        if auth_error is not None:
+            return auth_error
+        note_id = request.path_params["note_id"]
+        result = await asyncio.to_thread(delete_note, service, note_id)
+        if result is None:
+            return JSONResponse(
+                {"error": "Not found"},
+                status_code=404,
+                headers=_SECURITY_HEADERS,
+            )
+        return JSONResponse(result, headers=_SECURITY_HEADERS)
+
+    @mcp.custom_route("/api/notes/{note_id}/tags", methods=["PATCH"])
+    async def api_note_tags(request: Request) -> JSONResponse:
+        """Update canonical tags on a note."""
+        auth_error = _check_request_auth(request, settings)
+        if auth_error is not None:
+            return auth_error
+        note_id = request.path_params["note_id"]
+        try:
+            body = await request.json()
+            tags = body.get("tags") if isinstance(body, dict) else None
+        except Exception:
+            tags = None
+        if not isinstance(tags, list):
+            return JSONResponse(
+                {"error": "tags must be a list of strings"},
+                status_code=400,
+                headers=_SECURITY_HEADERS,
+            )
+        result = await asyncio.to_thread(edit_note_tags, service, note_id, tags)
+        if result is None:
+            return JSONResponse(
+                {"error": "Not found"},
+                status_code=404,
+                headers=_SECURITY_HEADERS,
+            )
+        return JSONResponse(result, headers=_SECURITY_HEADERS)
+
+    @mcp.custom_route("/api/debug/search", methods=["POST"])
+    async def api_debug_search(request: Request) -> JSONResponse:
+        """Run hybrid search debugger with inclusion/exclusion explanations."""
+        auth_error = _check_request_auth(request, settings)
+        if auth_error is not None:
+            return auth_error
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse(
+                {"error": "Invalid JSON body"},
+                status_code=400,
+                headers=_SECURITY_HEADERS,
+            )
+        query = body.get("query", "") if isinstance(body, dict) else ""
+        if not isinstance(query, str) or not query.strip():
+            return JSONResponse(
+                {"error": "query is required"},
+                status_code=400,
+                headers=_SECURITY_HEADERS,
+            )
+        raw_mode = body.get("answer_mode", "conservative")
+        mode: AnswerMode = (
+            "exploration" if raw_mode == "exploration" else "conservative"
+        )
+        space_id = body.get("space_id") or None
+        user_id = body.get("user_id") or None
+        allowed = resolve_allowed_spaces(
+            user_id,
+            space_id=space_id,
+            data_dir=settings.data_dir,
+        )
+        data = await asyncio.to_thread(
+            debug_hybrid_search,
+            service,
+            query,
+            space_id=space_id,
+            allowed_spaces=allowed,
+            answer_mode=mode,
+        )
+        return JSONResponse(data, headers=_SECURITY_HEADERS)
+
+    @mcp.custom_route("/api/graph", methods=["GET"])
+    async def api_graph(request: Request) -> JSONResponse:
+        """Return real project/repository graph data."""
+        auth_error = _check_request_auth(request, settings)
+        if auth_error is not None:
+            return auth_error
+        focus_id = request.query_params.get("focus_id") or None
+        space_id = request.query_params.get("space_id") or None
+        try:
+            limit = int(request.query_params.get("limit", "120"))
+        except ValueError:
+            limit = 120
+        data = await asyncio.to_thread(
+            get_knowledge_graph,
+            service,
+            focus_id=focus_id,
+            space_id=space_id,
+            limit=limit,
+        )
         return JSONResponse(data, headers=_SECURITY_HEADERS)
 
     @mcp.tool(
