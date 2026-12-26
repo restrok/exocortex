@@ -52,6 +52,7 @@ x-brain-environment: &brain-environment
   BRAIN_OTEL_EXPORTER_INSECURE: "${BRAIN_OTEL_EXPORTER_INSECURE:-true}"
   BRAIN_OTEL_METRIC_EXPORT_INTERVAL_MS: "${BRAIN_OTEL_METRIC_EXPORT_INTERVAL_MS:-10000}"
   BRAIN_OTEL_SPAN_EXPORT_DELAY_MS: "${BRAIN_OTEL_SPAN_EXPORT_DELAY_MS:-5000}"
+  BRAIN_LOG_FORMAT: "${BRAIN_LOG_FORMAT:-json}"
 
 services:
   neo4j:
@@ -132,6 +133,16 @@ services:
     depends_on:
       neo4j:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/healthz', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     extra_hosts:
       - "host.docker.internal:host-gateway"
     restart: unless-stopped
@@ -147,6 +158,10 @@ services:
     depends_on:
       neo4j:
         condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     extra_hosts:
       - "host.docker.internal:host-gateway"
     restart: unless-stopped

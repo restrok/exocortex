@@ -3239,7 +3239,7 @@ def _annotate_search_result(
 ) -> None:
     """Attach explainable retrieval and claim-support metadata."""
     document_tokens = set(_tokens(" ".join([note.metadata.title, note.content])))
-    labels = set(label.lower() for label in _effective_labels(note))
+    labels = {label.lower() for label in _effective_labels(note)}
     reasons: list[str] = []
     for phrase in analysis.phrases:
         if phrase in note.metadata.title.lower() or phrase in note.content.lower():

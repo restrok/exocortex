@@ -129,7 +129,7 @@ class AssetStore:
         """Create assets directory tree, manifest file, and index DB idempotently."""
         self.root.mkdir(mode=dir_mode, parents=True, exist_ok=True)
         try:
-            os.chmod(self.root, dir_mode)
+            self.root.chmod(dir_mode)
         except OSError:
             pass
 
@@ -137,14 +137,14 @@ class AssetStore:
             cat_dir = self.root / category
             cat_dir.mkdir(mode=dir_mode, parents=True, exist_ok=True)
             try:
-                os.chmod(cat_dir, dir_mode)
+                cat_dir.chmod(dir_mode)
             except OSError:
                 pass
 
         if not self.manifest_path.exists():
             self.manifest_path.touch(mode=file_mode, exist_ok=True)
             try:
-                os.chmod(self.manifest_path, file_mode)
+                self.manifest_path.chmod(file_mode)
             except OSError:
                 pass
 
@@ -171,7 +171,7 @@ class AssetStore:
             conn.commit()
         if self.db_path.exists():
             try:
-                os.chmod(self.db_path, file_mode)
+                self.db_path.chmod(file_mode)
             except OSError:
                 pass
 

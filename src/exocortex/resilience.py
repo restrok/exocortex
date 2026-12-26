@@ -38,7 +38,7 @@ class CircuitBreaker:
             if self._state == "closed":
                 return True
             if self._state == "open":
-                assert self._opened_at is not None  # noqa: S101
+                assert self._opened_at is not None
                 elapsed = time.monotonic() - self._opened_at
                 if elapsed >= self._recovery_timeout_seconds:
                     self._state = "half_open"
@@ -100,7 +100,7 @@ def atomic_write_text(path: Path, content: str, encoding: str = "utf-8") -> None
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp_path, path)
+        tmp_path.replace(path)
     except Exception:
         if tmp_path.exists():
             tmp_path.unlink(missing_ok=True)

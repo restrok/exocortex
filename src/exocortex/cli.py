@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import shutil
 import subprocess  # nosec B404
 import sys
@@ -542,7 +541,7 @@ def config_init(
         encoding="utf-8",
     )
     try:
-        os.chmod(output, 0o600)
+        output.chmod(0o600)
     except OSError:
         pass
     typer.echo(f"Wrote configuration to {output}.")
