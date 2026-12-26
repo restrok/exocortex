@@ -266,14 +266,45 @@ class _ExocortexASGIMiddleware:
 
 
 class _ExocortexFastMCP(FastMCP):
-    """FastMCP subclass wrapping Streamable HTTP with pure ASGI security middleware."""
+    """FastMCP subclass wrapping Streamable HTTP with middleware and lifespan."""
 
-    def __init__(self, *args: Any, exocortex_settings: Settings, **kwargs: Any) -> None:
+    def __init__(
+        self,
+        *args: Any,
+        exocortex_settings: Settings,
+        exocortex_service: BrainService,
+        **kwargs: Any,
+    ) -> None:
         super().__init__(*args, **kwargs)
         self._exocortex_settings = exocortex_settings
+        self._exocortex_service = exocortex_service
 
     def streamable_http_app(self) -> Starlette:
         app = super().streamable_http_app()
+        orig_lifespan = app.router.lifespan_context
+        service = self._exocortex_service
+
+        @contextlib.asynccontextmanager
+        async def _app_lifespan(starlette_app: Starlette) -> AsyncIterator[Any]:
+            warmup_task: asyncio.Task[int] | None = None
+            if hasattr(service, "vault") and hasattr(service.vault, "warm_index"):
+                warmup_task = asyncio.create_task(
+                    asyncio.to_thread(service.vault.warm_index)
+                )
+            try:
+                async with orig_lifespan(starlette_app) as state:
+                    yield state
+            finally:
+                if warmup_task is not None:
+                    if not warmup_task.done():
+                        warmup_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await warmup_task
+                if hasattr(service, "close"):
+                    service.close()
+                flush_telemetry()
+
+        app.router.lifespan_context = _app_lifespan
         return cast(
             Starlette,
             _ExocortexASGIMiddleware(app, self._exocortex_settings),
@@ -357,29 +388,10 @@ def create_server(settings: Settings | None = None) -> FastMCP:
     settings = settings or Settings()
     service = BrainService(settings)
 
-    @contextlib.asynccontextmanager
-    async def _lifespan(_server: FastMCP[Any]) -> AsyncIterator[None]:
-        warmup_task: asyncio.Task[int] | None = None
-        if hasattr(service, "vault") and hasattr(service.vault, "warm_index"):
-            warmup_task = asyncio.create_task(
-                asyncio.to_thread(service.vault.warm_index)
-            )
-        try:
-            yield
-        finally:
-            if warmup_task is not None:
-                if not warmup_task.done():
-                    warmup_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await warmup_task
-            if hasattr(service, "close"):
-                service.close()
-            flush_telemetry()
-
     mcp = _ExocortexFastMCP(
         name="Codex Work Brain",
         exocortex_settings=settings,
-        lifespan=_lifespan,
+        exocortex_service=service,
         instructions=(
             "Use brain_recommend_workflow before executing a repeated task, "
             "then use brain_search for historical context. Deprioritized "
