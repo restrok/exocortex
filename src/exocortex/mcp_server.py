@@ -10,6 +10,7 @@ import re
 import uuid
 from collections.abc import AsyncIterator
 from datetime import date
+from http.cookies import SimpleCookie
 from pathlib import Path
 from typing import Any, cast
 from urllib.parse import urlsplit
@@ -18,7 +19,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, JSONResponse
+from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from exocortex.config import Settings
@@ -35,6 +36,7 @@ from exocortex.dashboard_ops import (
     promote_note,
     reconcile_neo4j_orphans,
 )
+from exocortex.dashboard_ui import render_login_html
 from exocortex.logging_config import (
     get_request_id,
     reset_request_id,
@@ -76,6 +78,11 @@ _SAFE_REQUEST_ID_RE = re.compile(r"^[a-zA-Z0-9._-]{1,64}$")
 _MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 _MAX_TRANSCRIPT_BYTES = 2_000_000
 _MAX_REMEMBER_CHARS = 200_000
+_SESSION_COOKIE = "exocortex_session"
+_SESSION_MAX_AGE = 30 * 24 * 3600
+_PUBLIC_AUTH_PATHS = frozenset(
+    {"/healthz", "/login", "/api/auth/login", "/api/auth/logout"}
+)
 
 
 def _with_request_id(envelope: ResponseEnvelope) -> dict[str, Any]:
@@ -106,18 +113,63 @@ def _is_token_valid(auth_header: str, expected: str) -> bool:
     return hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
 
 
+def _derive_session_value(expected: str) -> str:
+    """Derive a domain-separated HMAC session cookie value from the auth token."""
+    return hmac.new(
+        expected.encode("utf-8"),
+        b"exocortex-dashboard-session-v1",
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def _extract_cookie(cookie_header: str, name: str) -> str:
+    """Safely extract one cookie value from a raw Cookie header."""
+    if not cookie_header:
+        return ""
+    jar = SimpleCookie()
+    try:
+        jar.load(cookie_header)
+    except Exception:  # pylint: disable=broad-except
+        return ""
+    morsel = jar.get(name)
+    return morsel.value if morsel is not None else ""
+
+
+def _is_cookie_valid(cookie_header: str, expected: str) -> bool:
+    """Validate the dashboard session cookie in constant time."""
+    if not expected:
+        return False
+    provided = _extract_cookie(cookie_header, _SESSION_COOKIE)
+    if not provided:
+        return False
+    expected_cookie = _derive_session_value(expected)
+    return hmac.compare_digest(
+        provided.encode("utf-8"),
+        expected_cookie.encode("utf-8"),
+    )
+
+
+def _is_dashboard_authorized(headers: dict[str, str], expected: str) -> bool:
+    """Allow dashboard/API access via Bearer token or valid session cookie."""
+    return _is_token_valid(headers.get("authorization", ""), expected) or (
+        _is_cookie_valid(headers.get("cookie", ""), expected)
+    )
+
+
 def _check_request_auth(request: Request, settings: Settings) -> JSONResponse | None:
-    """Return a 401 response when optional Bearer authentication fails."""
+    """Return a 401 response when Bearer or session cookie authentication fails."""
     expected = _configured_auth_token(settings)
     if not expected:
         return None
-    if not _is_token_valid(request.headers.get("authorization", ""), expected):
-        return JSONResponse(
-            {"error": "Unauthorized"},
-            status_code=401,
-            headers=_SECURITY_HEADERS,
-        )
-    return None
+    if _is_token_valid(request.headers.get("authorization", ""), expected):
+        return None
+    if _is_cookie_valid(request.headers.get("cookie", ""), expected):
+        return None
+    return JSONResponse(
+        {"error": "Unauthorized"},
+        status_code=401,
+        headers=_SECURITY_HEADERS,
+    )
 
 
 def _is_same_origin(origin: str, host: str) -> bool:
@@ -169,14 +221,33 @@ class _ExocortexASGIMiddleware:
         try:
             path = scope.get("path", "")
             method = scope.get("method", "GET").upper()
-            if path != "/healthz":
+            if path not in _PUBLIC_AUTH_PATHS:
                 expected = _configured_auth_token(self._settings)
-                if expected and not _is_token_valid(
-                    headers.get("authorization", ""), expected
-                ):
-                    response = JSONResponse({"error": "Unauthorized"}, status_code=401)
-                    await response(scope, receive, send_with_headers)
-                    return
+                if expected:
+                    is_mcp_path = path == "/mcp" or path.startswith("/mcp/")
+                    if is_mcp_path:
+                        if not _is_token_valid(
+                            headers.get("authorization", ""), expected
+                        ):
+                            response = JSONResponse(
+                                {"error": "Unauthorized"}, status_code=401
+                            )
+                            await response(scope, receive, send_with_headers)
+                            return
+                    elif not _is_dashboard_authorized(headers, expected):
+                        if (
+                            path in {"/", "/dashboard"}
+                            and method == "GET"
+                            and "text/html" in headers.get("accept", "").lower()
+                        ):
+                            redirect = RedirectResponse("/login", status_code=303)
+                            await redirect(scope, receive, send_with_headers)
+                            return
+                        response = JSONResponse(
+                            {"error": "Unauthorized"}, status_code=401
+                        )
+                        await response(scope, receive, send_with_headers)
+                        return
 
             if path.startswith("/api/") and method in _MUTATING_METHODS:
                 origin = headers.get("origin", "")
@@ -340,6 +411,71 @@ def create_server(settings: Settings | None = None) -> FastMCP:
         del request
         return JSONResponse({"status": "ok"}, headers=_SECURITY_HEADERS)
 
+    @mcp.custom_route("/login", methods=["GET"])
+    async def login_page(request: Request) -> HTMLResponse | RedirectResponse:
+        """Serve the dark-mode token login page for the operational console."""
+        expected = _configured_auth_token(settings)
+        if (
+            not expected
+            or _is_token_valid(request.headers.get("authorization", ""), expected)
+            or _is_cookie_valid(request.headers.get("cookie", ""), expected)
+        ):
+            return RedirectResponse("/", status_code=303, headers=_SECURITY_HEADERS)
+        return HTMLResponse(render_login_html(), headers=_SECURITY_HEADERS)
+
+    @mcp.custom_route("/api/auth/login", methods=["POST"])
+    async def api_auth_login(request: Request) -> JSONResponse:
+        """Validate the access token and issue an HttpOnly dashboard session cookie."""
+        expected = _configured_auth_token(settings)
+        if not expected:
+            return JSONResponse({"status": "ok"}, headers=_SECURITY_HEADERS)
+        provided = ""
+        content_type = request.headers.get("content-type", "").lower()
+        if "application/json" in content_type:
+            try:
+                body = await request.json()
+                if isinstance(body, dict):
+                    provided = str(body.get("token", "")).strip()
+            except ValueError:
+                provided = ""
+        else:
+            form = await request.form()
+            provided = str(form.get("token", "")).strip()
+
+        if not provided or not hmac.compare_digest(
+            provided.encode("utf-8"),
+            expected.encode("utf-8"),
+        ):
+            return JSONResponse(
+                {"error": "Invalid token"},
+                status_code=401,
+                headers=_SECURITY_HEADERS,
+            )
+
+        is_https = (
+            request.url.scheme == "https"
+            or request.headers.get("x-forwarded-proto", "").lower() == "https"
+        )
+        response = JSONResponse({"status": "ok"}, headers=_SECURITY_HEADERS)
+        response.set_cookie(
+            key=_SESSION_COOKIE,
+            value=_derive_session_value(expected),
+            max_age=_SESSION_MAX_AGE,
+            path="/",
+            httponly=True,
+            samesite="lax",
+            secure=is_https,
+        )
+        return response
+
+    @mcp.custom_route("/api/auth/logout", methods=["POST"])
+    async def api_auth_logout(request: Request) -> JSONResponse:
+        """Clear the dashboard session cookie."""
+        del request
+        response = JSONResponse({"status": "ok"}, headers=_SECURITY_HEADERS)
+        response.delete_cookie(key=_SESSION_COOKIE, path="/")
+        return response
+
     @mcp.custom_route("/", methods=["GET"])
     async def dashboard_root(request: Request) -> HTMLResponse | JSONResponse:
         """Serve the ultra-lightweight dark-mode Exocortex dashboard."""
@@ -363,7 +499,9 @@ def create_server(settings: Settings | None = None) -> FastMCP:
             return False
         expected = _configured_auth_token(settings)
         if expected:
-            return _is_token_valid(request.headers.get("authorization", ""), expected)
+            return _is_token_valid(
+                request.headers.get("authorization", ""), expected
+            ) or _is_cookie_valid(request.headers.get("cookie", ""), expected)
         client_host = request.client.host if request.client else ""
         return client_host in {"127.0.0.1", "::1", "testclient"}
 

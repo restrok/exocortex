@@ -121,9 +121,15 @@ CONSOLE_JS = r"""
       });
     }
 
+    async function signOut() {
+      await fetch('/api/auth/logout', { method: 'POST' });
+      window.location.href = '/login';
+    }
+
     async function refreshOverview() {
       const url = showAdmin ? '/api/dashboard?admin=1' : '/api/dashboard';
       const res = await fetch(url);
+      if (res.status === 401) { window.location.href = '/login'; return; }
       if (res.ok) renderOverview(await res.json());
     }
 
@@ -164,6 +170,7 @@ CONSOLE_JS = r"""
       let url = '/api/triage?limit=60&state=' + encodeURIComponent(triageState);
       if (q) url += '&q=' + encodeURIComponent(q);
       const res = await fetch(url);
+      if (res.status === 401) { window.location.href = '/login'; return; }
       if (!res.ok) return;
       const payload = await res.json();
       const c = payload.counts || {};
@@ -294,6 +301,7 @@ CONSOLE_JS = r"""
       else if (topic) params.set('topic_label', topic);
       const url = '/api/graph' + (params.toString() ? '?' + params.toString() : '');
       const res = await fetch(url);
+      if (res.status === 401) { window.location.href = '/login'; return; }
       if (!res.ok) return;
       const data = await res.json();
       document.getElementById('graph-source').textContent =
