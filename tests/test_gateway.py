@@ -934,3 +934,17 @@ def test_gateway_rejects_invalid_payloads(tmp_path) -> None:
         gateway.extract("sanitized")
     with pytest.raises(GatewayError):
         _clean_json("no object")
+
+
+def test_gateway_recreates_owned_client_after_close(tmp_path) -> None:
+    """Owned HTTP client self-heals if closed before a subsequent request."""
+    gateway = GatewayClient(make_settings(tmp_path / "brain"))
+    original_client = gateway._client
+    gateway.close()
+    assert original_client.is_closed
+
+    recreated_client = gateway._http_client()
+    assert recreated_client is not original_client
+    assert not recreated_client.is_closed
+    gateway.close()
+    assert recreated_client.is_closed

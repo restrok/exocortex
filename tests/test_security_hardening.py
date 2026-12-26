@@ -337,3 +337,55 @@ def test_dashboard_cookie_login_and_mcp_bearer_only(tmp_path: Path) -> None:
             assert after_logout.status_code == 401
 
     asyncio.run(_run())
+
+
+def test_stateless_mcp_requests_do_not_close_shared_gateway_client(
+    tmp_path: Path,
+) -> None:
+    """Shared GatewayClient must stay open across multiple stateless MCP calls."""
+    settings = make_settings(tmp_path / "brain").model_copy(
+        update={"mcp_auth_token": SecretStr("lifespan-secret")}
+    )
+    server = create_server(settings)
+    app = server.streamable_http_app()
+    starlette_app = app._app  # pylint: disable=protected-access
+    service = server._exocortex_service  # pylint: disable=protected-access
+
+    init_payload = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "pytest", "version": "1.0"},
+        },
+    }
+    headers = {
+        "Authorization": "Bearer lifespan-secret",
+        "Accept": "application/json, text/event-stream",
+    }
+
+    async def _run() -> None:
+        async with starlette_app.router.lifespan_context(starlette_app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://127.0.0.1:8765"
+            ) as client:
+                async with client.stream(
+                    "POST", "/mcp", json=init_payload, headers=headers
+                ) as first:
+                    assert first.status_code == 200
+                    await first.aread()
+                assert not service.gateway._client.is_closed
+
+                async with client.stream(
+                    "POST", "/mcp", json=init_payload, headers=headers
+                ) as second:
+                    assert second.status_code == 200
+                    await second.aread()
+                assert not service.gateway._client.is_closed
+
+        assert service.gateway._client.is_closed
+
+    asyncio.run(_run())

@@ -60,14 +60,23 @@ class GatewayClient:
         """Initialize a client with explicit request timeouts and breakers."""
         self._settings = settings
         self._owns_client = client is None
+        self._client_lock = threading.Lock()
         self._client = client or httpx.Client(timeout=settings.llm_timeout_seconds)
         self._llm_breaker = CircuitBreaker("llm_gateway")
         self._embedding_breaker = CircuitBreaker("embedding_gateway")
 
+    def _http_client(self) -> httpx.Client:
+        """Return an open HTTP client, recreating owned clients if closed."""
+        with self._client_lock:
+            if self._owns_client and getattr(self._client, "is_closed", False):
+                self._client = httpx.Client(timeout=self._settings.llm_timeout_seconds)
+            return self._client
+
     def close(self) -> None:
         """Close the underlying HTTP client when owned by this gateway."""
-        if self._owns_client:
-            self._client.close()
+        with self._client_lock:
+            if self._owns_client:
+                self._client.close()
 
     def __enter__(self) -> GatewayClient:
         return self
@@ -709,7 +718,7 @@ class GatewayClient:
             ) as attempt_span:
                 try:
                     with _wall_clock_timeout(remaining):
-                        response = self._client.request(method, url, **kwargs)
+                        response = self._http_client().request(method, url, **kwargs)
                 except Exception as error:  # pylint: disable=broad-except
                     elapsed_wall = time.time() - attempt_started_wall
                     elapsed_monotonic = monotonic_seconds() - attempt_started_monotonic
